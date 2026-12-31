@@ -1,0 +1,10 @@
+/.deps
+/drivers/garnet-wddm/out/
+__pycache__/
+
+/drivers/garnet-gmuboot/*fw.h
+*.sys
+*.fw
+/collect
+/patches/manifests
+/patches/recipe-20261126

@@ -1,0 +1,63 @@
+; A710 render-only WDDM package. Raise DriverVer with every build: 0.0.<build>.0.
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=12/24/2026,0.0.21.0
+CatalogFile=garnetwddm.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Garnet,NTARM64.10.0...22000
+
+; Only this ID: it exists only in the RAM-booted trial image. Never add GOP, ROOT or QCOM IDs.
+[Garnet.NTARM64.10.0...22000]
+%DeviceDesc%=GarnetWddm,ACPI\GRNT0710
+
+[SourceDisksNames]
+1=%Disk%
+
+[SourceDisksFiles]
+garnetwddm.sys=1
+garnet_d3d11umd.dll=1 ; umd
+libvulkan_freedreno.dll=1 ; umd
+
+[DestinationDirs]
+; 13 = driver store (DCH): removing the package removes the binary, nothing left in System32.
+GarnetWddm.Files=13
+
+; Display class installer requires FeatureScore. F6 = vendor WDDM; ranking is moot with a private ID.
+; dxgkrnl refuses a render adapter without a user-mode driver name (static reading, wddm-ddi/MATRIX.md K3, U2).
+; It loads libvulkan_freedreno.dll from its own directory. "wddm_install.ps1 -DriverOnly" drops the lines that end in "; umd"; the name
+; stays and nothing answers to it, as in builds 1 to 6.
+[GarnetWddm]
+FeatureScore=F6
+CopyFiles=GarnetWddm.Files
+AddReg=GarnetWddm.Reg
+
+[GarnetWddm.Reg]
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,"<>","%13%\garnet_d3d11umd.dll","%13%\garnet_d3d11umd.dll"
+
+[GarnetWddm.Files]
+garnetwddm.sys
+garnet_d3d11umd.dll ; umd
+libvulkan_freedreno.dll ; umd
+
+[GarnetWddm.Services]
+AddService=garnetwddm,0x00000002,GarnetWddm.Service
+
+[GarnetWddm.Service]
+DisplayName=%DeviceDesc%
+ServiceType=1
+; Demand start: PnP loads it at every boot, as any display driver. The installer sets 4 while a build is under test.
+StartType=3
+ErrorControl=0
+LoadOrderGroup=Video
+ServiceBinary=%13%\garnetwddm.sys
+
+[Strings]
+REG_MULTI_SZ=0x00010000
+Provider="garnet-woa"
+DeviceDesc="Garnet A710 render-only (trial)"
+Disk="Garnet WDDM trial disk"
