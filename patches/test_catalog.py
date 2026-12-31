@@ -2,6 +2,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import sys
 
@@ -30,6 +31,9 @@ class Package(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        log = Path(tmp.name) / "boot.log"
+        log.touch()
+        self.enterContext(patch.object(c, "LOG", str(log)))
         self.pkg = Path(tmp.name) / "v99"
         self.pkg.mkdir()
         (self.pkg / "garnetwddm.inf").write_text("DriverVer=12/24/2026,0.0.99.0\n")
