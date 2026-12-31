@@ -63,6 +63,7 @@ void hw_contain(void) { CHECK(dead && mapped); }
 #ifdef GW_DDR_VOTE
 static int stops;
 int hw_stop(int test) { CHECK(dead && mapped && !test); stops++; return 1; }
+struct hw_ddr hw_ddr = {.set = 2};
 enum hw_result hw_ddr_vote(uint32_t index) { (void)index; return HW_OK; }
 #endif
 enum hw_result hw_recover(struct hw_info *h)
@@ -75,7 +76,12 @@ enum hw_result hw_recover(struct hw_info *h)
 }
 struct hw_fault hw_fault;
 static void noop(void) {}
+#ifdef GW_DDR_VOTE
+static uint64_t clock_now(void) { return 7 + 1000 * (uint64_t)polls; }
+static const struct ex_os os = {noop, noop, NULL, NULL, clock_now};
+#else
 static const struct ex_os os = {noop, noop, NULL, NULL, NULL};
+#endif
 static int wait_copy(void) { CHECK(mapped && busy && !x.acked); return !hung && !late; }
 static void check_stream(void)
 {
@@ -130,7 +136,14 @@ int main(void)
    fb.pitch = 4884;
    CHECK(!COPY() && !published);
    fb.pitch = 4880;
+#ifdef GW_DDR_VOTE
+   x.gov.on = 1; /* its time is load for the dynamic clock */
+#endif
    CHECK(COPY() && !mapped && published == 1 && polls == 2);
+#ifdef GW_DDR_VOTE
+   CHECK(x.gov.busy == 2000);
+   x.gov.on = 0;
+#endif
    check_stream();
    CHECK(x.last_accepted == 99 && x.last_completed == 75 && !x.running && !x.tail);
    for (unsigned p = 4896; p <= 4928; p += 32) {

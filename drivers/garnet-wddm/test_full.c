@@ -377,19 +377,26 @@ static int release(void)
 #ifdef GW_DDR_VOTE
 struct hw_ddr hw_ddr = {.set = 2};
 struct hw_stopped hw_stopped;
+struct hw_clock hw_clock;
+int hw_meter;
 static uint32_t ex_stops, hw_stops;
-void ex_unvote(struct ex *x) { if (x->vote != 2) x->vote = 0; }
+void ex_unvote(struct ex *x) { if (x->vote > 2 && x->vote <= 5) x->vote = 0; }
 void ex_stop(struct ex *x) { UNREFERENCED_PARAMETER(x); ex_stops++; }
 void hw_save(void) { }
 int hw_stop(int test) { hw_stops += test ? 1 : 100; return 1; }
 void ex_vote(struct ex *x, uint32_t index) { x->vote = index; }
+void ex_raise(struct ex *x, uint32_t index, uint32_t seen) { x->vote = seen == x->votes_over ? index : 2; }
+uint32_t ex_vote_seen(struct ex *x) { return x->votes_over; }
+void ex_vote_over(struct ex *x) { x->votes_over++; x->vote = 2; }
+static uint32_t hangs;
+int hw_hang(struct hw_info *c) { UNREFERENCED_PARAMETER(c); if (hw_stops) return 0; hangs++; return 1; }
 static int ddr_line(uint32_t code, uint64_t b, uint64_t c)
 {
    LONG i = journal_next - 1;
    return i >= 0 && journal.e[i].what == L_DISPLAY && journal.e[i].a == code && journal.e[i].b == b && journal.e[i].c == c;
 }
 #define TEMP(t) (T.at = (LONG64)now, T.current = (t))
-static void reset_now(void) { ddr.until = 0; InterlockedIncrement(&ddr.resets); }
+static void reset_now(void) { ddr.until = 0; ex_vote_over(&A.ex); }
 static int ddr_test(void)
 {
    ULONGLONG was = now;
@@ -399,8 +406,35 @@ static int ddr_test(void)
    ddr_key = 0; ddr_value = 4 | 60 << 16;
    CHECK(!ddr_poll() && !ddr_poll() && journal_next == lines); /* left from before the start */
    ddr_value = 2; CHECK(ddr_poll() == 2 && ddr_line(57, 1ull << 32 | 2, 5000ull << 32 | 2));
-   static const ULONG bad[] = {0, 1, 1 | 60 << 16, 5 | 60 << 16, 8 | 60 << 16, 0xff | 60 << 16, 4, 3, 4 | 601 << 16, 0x104 | 60 << 16, 0xffffffff, 60 << 16};
+   static const ULONG bad[] = {0, 1, 1 | 60 << 16, 5 | 61 << 16, 5, 6 | 60 << 16, 8 | 60 << 16, 0xff | 60 << 16, 4, 3, 4 | 601 << 16, 0x104 | 60 << 16, 0xffffffff, 60 << 16};
    for (unsigned i = 0; i < ARRAYSIZE(bad); i++) { ddr_value = bad[i]; CHECK(ddr_poll() == 2 && ddr.index == 2 && !ddr_poll()); }
+   ddr_value = 5 | 60 << 16; CHECK(ddr_poll() == 5); ddr_value = 2; CHECK(ddr_poll() == 2);
+   ddr_value = 5 | 60 << 16; CHECK(ddr_poll() == 5); ddr_value = 5 | 59 << 16; CHECK(ddr_poll() == 2 && !ddr_ok()); /* not renewed */
+   ddr_value = 5 | 60 << 16; CHECK(ddr_poll() == 5); ddr_value = 4 | 600 << 16; CHECK(ddr_poll() == 2);
+   hw_ddr.set = 5; ddr_value = 4 | 599 << 16; CHECK(ddr_poll() == 2); hw_ddr.set = 2; /* the way back is not proven yet */
+   /* the 295 MHz trial: 10 s, no more and no less, not renewed and not replaced by a higher level */
+   static const ULONG odd[] = {HW_295, HW_345, HW_295 | 9 << 16, HW_295 | 11 << 16, HW_345 | 60 << 16, (HW_295 - 1) | 10 << 16, (HW_345 + 1) | 10 << 16};
+   for (unsigned i = 0; i < ARRAYSIZE(odd); i++) { ddr_value = odd[i]; CHECK(ddr_poll() == 2 && ddr.index == 2 && !ddr_poll()); }
+   for (unsigned i = 0; i < 2; i++) {
+      const uint32_t mhz = i ? HW_345 : HW_295;
+      ddr_value = mhz | 10 << 16; CHECK(ddr_poll() == mhz && ddr_ok());
+      now += 99999999; TEMP(400); CHECK(!ddr_poll() && ddr_ok());
+      now++; CHECK(!ddr_ok() && ddr_poll() == 2);
+      now -= 100000000; TEMP(400); ddr_value = 2; CHECK(ddr_poll() == 2);
+      ddr_value = mhz | 10 << 16; CHECK(ddr_poll() == mhz); ddr_value = 5 | 10 << 16; CHECK(ddr_poll() == 2 && !ddr_ok());
+      hw_ddr.set = mhz; A.ex.vote = 0; TEMP(0); now += 600000000; ddr_guard(); CHECK(!A.ex.vote && !ex_stops && !ddr.due); /* the normal state: hot, dark or late, nothing to guard */
+      A.ex.vote = EX_AUTO; ddr_guard(); CHECK(A.ex.vote == EX_AUTO); A.ex.vote = 0;
+      now -= 600000000; TEMP(400); hw_ddr.set = 2;
+      ddr_value = mhz | 10 << 16; CHECK(ddr_poll() == mhz); TEMP(700); CHECK(ddr_poll() == 2); TEMP(400); ddr_value = 2; ddr_poll();
+   }
+   /* the dynamic clock: 1 to 60 s, not renewed, ended by heat */
+   static const ULONG never[] = {EX_AUTO, EX_AUTO | 61 << 16, (EX_AUTO + 1) | 10 << 16, (EX_AUTO - 1) | 10 << 16};
+   for (unsigned i = 0; i < ARRAYSIZE(never); i++) { ddr_value = never[i]; CHECK(ddr_poll() == 2 && ddr.index == 2 && !ddr_poll()); }
+   ddr_value = EX_AUTO | 1 << 16; CHECK(ddr_poll() == EX_AUTO && ddr_ok()); ddr_value = 2; CHECK(ddr_poll() == 2);
+   ddr_value = EX_AUTO | 60 << 16; CHECK(ddr_poll() == EX_AUTO && ddr_ok());
+   hw_ddr.set = HW_295; ddr_value = EX_AUTO | 59 << 16; CHECK(ddr_poll() == 2 && !ddr_ok());
+   ddr_value = 4 | 10 << 16; CHECK(ddr_poll() == 4 && hw_meter); ddr_value = 2; CHECK(ddr_poll() == 2 && !hw_meter); hw_ddr.set = 2; /* from the normal state a trial can start */
+   ddr_value = EX_AUTO | 60 << 16; CHECK(ddr_poll() == EX_AUTO); TEMP(700); CHECK(ddr_poll() == 2); TEMP(400); ddr_value = 2; ddr_poll();
    ddr_value = 4 | 2 << 16; CHECK(ddr_poll() == 4 && ddr_line(57, 1ull << 32 | ddr_value, 5000ull << 32 | 4));
    now += 19999999; CHECK(!ddr_poll());
    now++; CHECK(ddr_poll() == 2 && ddr_line(57, 2ull << 32 | ddr_value, 7000ull << 32 | 2));
@@ -424,7 +458,7 @@ static int ddr_test(void)
    now += 50000000; ddr_guard(); CHECK(!ex_stops);
    now++; ddr_guard(); CHECK(ex_stops == 1 && ddr_line(57, 6ull << 32 | 799, now / 10000 << 32));
    ddr_guard(); CHECK(ex_stops == 1);
-   ddr.guarded = 0; CHECK(!ddr_poll()); T.at = (LONG64)now; ddr_guard(); CHECK(ex_stops == 1);
+   ddr.guarded = 0; ddr.due = 0; CHECK(!ddr_poll()); T.at = (LONG64)now; ddr_guard(); CHECK(ex_stops == 1);
    TEMP(800); ddr_guard(); CHECK(ex_stops == 2 && ddr_line(57, 5ull << 32 | 800, now / 10000 << 32));
    ddr.guarded = 0; TEMP(0); hw_ddr.set = 0; ddr_guard(); CHECK(ex_stops == 2); /* unknown level: the same clock runs */
    now += 50000001; ddr_guard(); CHECK(ex_stops == 3);
@@ -432,17 +466,38 @@ static int ddr_test(void)
    /* a raise that waited, or a level that is due: the executor alone drops it */
    hw_ddr.set = 2; TEMP(400); ddr_value = 2; ddr_poll(); ddr_value = 4 | 10 << 16; CHECK(ddr_poll() == 4 && ddr_ok());
    A.ex.vote = 4; ddr_guard(); CHECK(A.ex.vote == 4);
-   CHECK(ddr_same()); in_read = 1; ddr_value = 3 | 10 << 16; CHECK(ddr_poll() == 3 && ddr_ok() && !ddr_same()); /* a reset while the registry is read */
+   CHECK(ddr.polled == ex_vote_seen(&A.ex)); in_read = 1; ddr_value = 3 | 10 << 16; CHECK(ddr_poll() == 3 && ddr_ok() && ddr.polled != ex_vote_seen(&A.ex)); /* a reset while the registry is read */
+   A.ex.vote = 0; ddr_ask(3); CHECK(A.ex.vote == 2);
+   ddr.polled = ex_vote_seen(&A.ex); ddr_ask(3); CHECK(A.ex.vote == 3);
    A.ex.vote = 4;
    TEMP(700); CHECK(!ddr_ok()); ddr_guard(); CHECK(!A.ex.vote);
    A.ex.vote = 4; TEMP(0); ddr_guard(); CHECK(!A.ex.vote);
    TEMP(400); now += 30000000; CHECK(ddr_ok()); now++; CHECK(!ddr_ok()); /* logger stuck for 3 s */
    hw_ddr.set = 4; ddr_guard(); CHECK(A.ex.vote == 2 && ex_stops == 3);
    A.ex.vote = 0; T.at = (LONG64)now; ddr_guard(); CHECK(!A.ex.vote);
-   now += 70000000; T.at = (LONG64)now; CHECK(!ddr_ok()); ddr_guard(); CHECK(A.ex.vote == 2 && ex_stops == 3); /* time over */
+   ddr.due = 0; now += 70000000; T.at = (LONG64)now; CHECK(!ddr_ok()); ddr_guard(); CHECK(A.ex.vote == 2 && ex_stops == 3); /* time over */
+   /* an endless job holds the vote up: cut 5 s after the level was due to end, however cool */
+   now += 50000000; T.at = (LONG64)now; ddr_guard(); CHECK(ex_stops == 3);
+   now++; T.at = (LONG64)now; ddr_guard(); CHECK(ex_stops == 4 && (uint32_t)(journal.e[journal_next - 1].b >> 32) == 7);
+   hw_ddr.set = 2; ddr_guard(); hw_ddr.set = 4; ddr_guard(); CHECK(ex_stops == 4); /* a new level starts again */
+   CHECK(!ddr.guarded); ddr.due = 0;
+   ddr.until = now + 600000000; TEMP(700); ddr_guard(); TEMP(690); CHECK(ddr_ok()); ddr_guard(); CHECK(ex_stops == 4); /* cooler again, but the job still holds the vote up */
+   now += 50000001; TEMP(690); ddr_guard(); CHECK(ex_stops == 5);
+   ddr.due = 0; ddr.guarded = 0; ddr.until = 0;
    A.ex.vote = 0; hw_ddr.set = 2; ddr.index = 2; TEMP(0);
    stop_key = STATUS_OBJECT_NAME_NOT_FOUND; CHECK(!stop_test());
-   stop_key = 0; stop_value = 0; CHECK(!stop_test()); stop_value = 2; CHECK(!stop_test()); stop_value = 1; CHECK(stop_test());
+   stop_key = 0; stop_value = 0; CHECK(!stop_test()); stop_value = 3; CHECK(!stop_test()); stop_value = 2; CHECK(stop_test() == 2); stop_value = 1; CHECK(stop_test() == 1);
+   /* the stop with an endless job of our own, only when asked for */
+   static __typeof__(A) before; /* the stop leaves flags that later tests must not see */
+   int quiet_was = quiet;
+   before = A;
+   for (stop_value = 1; stop_value <= 2; stop_value++) {
+      A.started = 1; A.thread = A.logger = NULL; quiet = 0; hw_stops = 0; hangs = 0;
+      retire_gpu();
+      CHECK(hangs == stop_value - 1 && hw_stops == 1 && quiet == 9);
+      if (hangs) CHECK(ddr_line(61, 1, now / 10000 << 32));
+   }
+   A = before; quiet = quiet_was; hw_stops = 0;
    stop_value = 0;
    lines = journal_next; ddr_log(); CHECK(journal_next == lines);
    hw_ddr = (struct hw_ddr){1, 4, 0, HW_DDR_FAILED, 418};
@@ -450,6 +505,19 @@ static int ddr_test(void)
    ddr_log(); CHECK(journal_next == lines + 1);
    hw_stopped = (struct hw_stopped){HW_STOP_OFF, 8, 127, {0xf8222800, 0x0022f001}, 0x80000005};
    ddr_log(); CHECK(journal_next == lines + 3 && ddr_line(60, 0x80000005, now / 10000 << 32) && journal.e[journal_next-2].b == (1ull << 32 | 0x87f) && journal.e[journal_next-2].c == 0xf82228000022f001ull);
+   ddr_log(); CHECK(journal_next == lines + 3);
+   /* the measured clock, once per second */
+   hw_clock = (struct hw_clock){7, 498, 502, 500}; T.current = 456;
+   A.ex.resetting = 1; ddr_log(); CHECK(journal_next == lines + 3); A.ex.resetting = 0;
+   ddr_log(); CHECK(journal_next == lines + 4 && ddr_line(62, 7ull << 32 | 498 << 16 | 502, now / 10000 << 32 | 456 << 16 | 500));
+   hw_clock.samples = 9; now += 9999999; ddr_log(); CHECK(journal_next == lines + 4);
+   now++; ddr_log(); CHECK(journal_next == lines + 5); now += 10000000; ddr_log(); CHECK(journal_next == lines + 5); /* nothing new */
+   hw_clock.samples = 0; ddr_log(); CHECK(journal_next == lines + 5);
+   /* votes of the normal state are not logged, unless they fail; of a trial they are */
+   hw_meter = 0; lines = journal_next; hw_ddr = (struct hw_ddr){2, HW_295, HW_295, HW_DDR_ACK, 0}; ddr_log(); CHECK(journal_next == lines);
+   hw_ddr = (struct hw_ddr){3, HW_345, HW_295, HW_DDR_FAILED, 418}; ddr_log(); CHECK(journal_next == lines + 1);
+   hw_ddr = (struct hw_ddr){4, 2, 2, HW_DDR_ACK, 0}; ddr_log(); CHECK(journal_next == lines + 2);
+   hw_meter = 1; hw_ddr = (struct hw_ddr){5, HW_345, HW_345, HW_DDR_ACK, 0}; ddr_log(); CHECK(journal_next == lines + 3); hw_meter = 0;
    ddr_log(); CHECK(journal_next == lines + 3);
    hw_stopped.result = 0; ddr.stop_logged = 0; hw_ddr.set = 2;
    now = was;
@@ -911,11 +979,12 @@ static int timeouts(HANDLE shown)
    journal.n = journal_next + 1;
    order=0; journal.n=0;
 #ifdef GW_DDR_VOTE
+   uint32_t over = A.ex.votes_over;
    ddr.until = ~0ull;
 #endif
    CHECK(ResetFromTimeout(&A) == STATUS_SUCCESS);
 #ifdef GW_DDR_VOTE
-   CHECK(!ddr.until && !ddr_same()); /* a raise from before the reset is over */
+   CHECK(!ddr.until && A.ex.votes_over == over + 1 && A.ex.vote == 2); /* a raise from before the reset is over */
 #endif
    CHECK(!order); /* flips are held: no registry write or disk flush, the logger saves within a second */
    int told = notified;
@@ -981,7 +1050,9 @@ static int scanout(void)
    DXGKARG_DESCRIBEALLOCATION d = {.hAllocation = other_owner};
    CHECK(!NT_SUCCESS(DescribeAllocation(&A, &d)));
    d.hAllocation = primary;
-   CHECK(DescribeAllocation(&A, &d) == STATUS_SUCCESS && d.Width == W && d.Height == H && d.Format == D3DDDIFMT_A8R8G8B8);
+   CHECK(DescribeAllocation(&A, &d) == STATUS_SUCCESS && d.Width == W && d.Height == H && d.Format == D3DDDIFMT_A8R8G8B8 && d.Rotation == D3DDDI_ROTATION_IDENTITY);
+   ((struct allocation *)primary)->surface.rotation = D3DDDI_ROTATION_270; CHECK(!DescribeAllocation(&A, &d) && d.Rotation == D3DDDI_ROTATION_270);
+   ((struct allocation *)primary)->surface.rotation = 0;
    DXGK_OPENALLOCATIONINFO oi[2] = {{.hAllocation = 7}, {.hAllocation = 8}};
    DXGKARG_OPENALLOCATION open = {.NumAllocations = 2, .pOpenAllocation = oi};
    struct mmu_process screen_owner = {.slot = 11};
@@ -2132,6 +2203,18 @@ __declspec(dllexport) int test(void)
    if (vote_line) return vote_line;
 #endif
    UINT index = 0;
+#ifdef GW_DDR_VOTE
+   /* what Task Manager and HWiNFO show: the level the GMU acknowledged */
+   static const uint32_t shown[][3] = {{2, 345, 345}, {3, 345, 345}, {4, 345, 345}, {HW_345, 345, 345}, {HW_295, 295, 345}, {5, 500, 500}, {0, 0, 345}};
+   DXGK_NODE_PERFDATA node;
+   q = (DXGKARG_QUERYADAPTERINFO){.Type=DXGKQAITYPE_NODEPERFDATA, .pInputData=&index, .InputDataSize=sizeof(index), .pOutputData=&node, .OutputDataSize=sizeof(node)};
+   hw_ddr.set = HW_295; hw_ddr.result = HW_DDR_FAILED; CHECK(!QueryAdapterInfo(&A, &q) && !node.Frequency && node.MaxFrequency == 345000000); /* no answer: 295 or 345 */
+   for (unsigned i = 0; i < ARRAYSIZE(shown); i++) {
+      hw_ddr.set = shown[i][0]; hw_ddr.result = HW_DDR_ACK;
+      CHECK(!QueryAdapterInfo(&A, &q) && node.Frequency == shown[i][1] * 1000000ull && node.MaxFrequency == shown[i][2] * 1000000ull);
+   }
+   hw_ddr.set = 2; hw_stopped.result = HW_STOP_OFF; CHECK(!QueryAdapterInfo(&A, &q) && !node.Frequency); hw_stopped.result = 0;
+#endif
    DXGK_ADAPTER_PERFDATA perf;
    q = (DXGKARG_QUERYADAPTERINFO){.Type=DXGKQAITYPE_ADAPTERPERFDATA, .pInputData=&index, .InputDataSize=sizeof(index),
                                  .pOutputData=&perf, .OutputDataSize=sizeof(perf)};

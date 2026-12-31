@@ -1540,7 +1540,7 @@ static NTSTATUS describe_surface(DXGKARG_DESCRIBEALLOCATION *a)
 #endif
    a->PrivateDriverFormatAttribute = 0;
    a->Flags.Value = 0;
-   a->Rotation = D3DDDI_ROTATION_IDENTITY;
+   a->Rotation = s->rotation ? (D3DDDI_ROTATION)s->rotation : D3DDDI_ROTATION_IDENTITY; /* another one than the desktop has: Windows never shows it, black screen (0.0.115.0) */
    return STATUS_SUCCESS;
 }
 

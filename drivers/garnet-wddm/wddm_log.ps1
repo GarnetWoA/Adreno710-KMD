@@ -3,9 +3,10 @@
 # DISPLAY 23 (hex): flip asked for what the copy does not do, first of each kind: kind<<32|input flags (kind: 1 more planes, 2 part of the screen, 4 immediate), rectangle left|top|right|bottom.
 # Flip (decimal), build word flip-swap: 35 0 state (1 = armed), 35 1 mode = about to read the pipe, 35 2 result (0 = go), 35 3 mode = first flip on the pipe,
 #   36 = flip lost (address written<<32|address wanted, FLUSH<<32|address in use), copies until the next start; 37 flips, late ones = back on the UEFI picture.
-# Build word ddr-vote (hex): 39 = asked: why<<32|registry value (why: 1 new value, 2 time over, 3 70 C, 4 no temperature; then hw_stop: 5 80 C, 6 no temperature for 5 s), ms since boot<<32|index. 3a = vote: index asked<<32|index set (0 unknown),
+# Build word ddr-vote (hex): 39 = asked: why<<32|registry value (why: 1 new value, 2 time over, 3 70 C, 4 no temperature; then hw_stop: 5 80 C, 6 no temperature for 5 s, 7 not back at 2 for 5 s), ms since boot<<32|index. 3a = vote: index asked<<32|index set (0 unknown),
 #   ms since boot<<32|failed check<<4|result (0 ACK, 1 refused, nothing sent, 2 no good ACK, GPU LOST).
-# 3b = hw_stop: result<<32|step<<8|proof (result 1 = GPU without power, 2 = not proven; proof bits HW_STOP_* in hw.h, 7f = all), GPUCC 05c before<<32|after. 3c = RBBM_STATUS before, ms since boot<<32.
+# 3b = hw_stop: result<<32|step<<8|proof (result 1 = GPU without power, 2 = not proven; proof bits HW_STOP_* in hw.h, 7f = all), GPUCC 05c before<<32|after. 3c = RBBM_STATUS before, ms since boot<<32. 3d = StopTest 2: 1 = the endless job of the driver was running just before.
+# 3e = measured clock above level 2, once per second: samples<<32|lowest<<16|highest MHz, ms since boot<<32|temperature in 0.1 C<<16|last MHz. Level 5 of 39 and 3a = 500 MHz with bus level 4; 127 = 295 MHz, 159 = 345 MHz, both with bus level 2. 64 in 39 = 295 or 345 MHz by load.
 # POST: status, width<<32|height, address; then target, pitch, format. FLIP: flags, address, segment<<32|stamp (0: no handle of ours).
 # SHOW_FAILED: stamp, address, bytes; one line per address, the copy goes on being tried. SYNC_FAILED: status, count, 1 at start.
 # FAULT: address, FSYNR0<<32|FSR, FSYNR1<<32|UCHE_CLIENT_PF (FSYNR1 low byte 0 CP, 3 UCHE, 4 CCU, 6 flag cache): a client touched an unmapped page; tolerated, first 64 logged.

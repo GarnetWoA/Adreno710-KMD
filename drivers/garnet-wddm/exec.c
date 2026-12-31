@@ -111,6 +111,51 @@ static void answer_preempts(struct ex *x)
    x->preempts = 0;
 }
 
+#ifdef GW_DDR_VOTE
+void ex_began(struct ex *x)
+{
+   if (x->gov.on)
+      x->gov.began = x->os->clock();
+}
+void ex_ended(struct ex *x)
+{
+   if (x->gov.on)
+      x->gov.busy += x->os->clock() - x->gov.began;
+}
+/* Under the lock, nothing running. The level to ask for now, 0 = none. EX_AUTO: windows of 0.1 s or more; up at 50 % for 0.2 s, down under 20 % for 1 s.
+ * So at most 2 votes in 1.2 s, and no steady load swings: 50 % at 295 MHz is 43 % at 345. */
+static uint32_t next_vote(struct ex *x)
+{
+   struct ex_gov *g = &x->gov;
+   uint32_t index = x->vote;
+   x->vote = 0;
+   if (!index && g->wanted && !g->on && hw_ddr.set == 2)
+      index = EX_AUTO;
+   if (index) {
+      *g = (struct ex_gov){.wanted = g->wanted, .on = index == EX_AUTO, .hz = g->hz};
+      if (g->on)
+         g->at = x->os->clock();
+      return g->on ? HW_345 : index;
+   }
+   if (g->on && hw_ddr.set != HW_295 && hw_ddr.set != HW_345) /* the first vote was refused, or a recovery went back to 2 */
+      g->on = g->wanted = 0;
+   if (!g->on)
+      return 0;
+   int slow = hw_ddr.set == HW_295;
+   uint64_t now = x->os->clock(), window = now - g->at;
+   if (window < g->hz / 10)
+      return 0;
+   uint64_t load = g->busy * 100 / window;
+   g->held = (slow ? load >= 50 : load < 20) ? g->held + window : 0;
+   g->at = now;
+   g->busy = 0;
+   if (g->held < (slow ? g->hz / 5 : g->hz))
+      return 0;
+   g->held = 0;
+   return slow ? HW_345 : HW_295;
+}
+#endif
+
 /* The whole ring is free: the GPU was idle at the last gate. */
 static int start(struct ex *x, const struct ex_entry *e, const struct gg_ib *ibs)
 {
@@ -153,6 +198,9 @@ static int start(struct ex *x, const struct ex_entry *e, const struct gg_ib *ibs
    }
    x->hw->wptr = wptr;
    x->idle_polls = 0;
+#ifdef GW_DDR_VOTE
+   ex_began(x);
+#endif
    int ok = hw_publish(wptr) == HW_OK;
    x->now.published = stamp(x);
    return ok;
@@ -186,17 +234,38 @@ void ex_vote(struct ex *x, uint32_t index)
    x->vote = index;
    x->os->unlock();
 }
+uint32_t ex_vote_seen(struct ex *x)
+{
+   x->os->lock();
+   uint32_t seen = x->votes_over;
+   x->os->unlock();
+   return seen;
+}
+void ex_raise(struct ex *x, uint32_t index, uint32_t seen)
+{
+   x->os->lock();
+   x->vote = seen == x->votes_over ? index : 2;
+   x->os->unlock();
+}
+void ex_vote_over(struct ex *x)
+{
+   x->os->lock();
+   x->votes_over++;
+   x->vote = 2;
+   x->gov.wanted = 0; /* the change of clock may be what hung it */
+   x->os->unlock();
+}
 void ex_unvote(struct ex *x)
 {
    x->os->lock();
-   if (x->vote != 2)
+   if (x->vote > 2 && x->vote <= 5)
       x->vote = 0;
    x->os->unlock();
 }
 void ex_stop(struct ex *x)
 {
    x->os->lock();
-   x->stop = 1;
+   x->stop = hw_ddr_high(); /* a reset may have proven 2 since the guard looked */
    x->os->unlock();
 }
 #endif
@@ -251,6 +320,9 @@ enum ex_next ex_step(struct ex *x)
       }
       if (r == HW_OK && hw_marker() != x->token && ++x->idle_polls < EX_MARKER_POLLS)
          return EX_POLL;
+#ifdef GW_DDR_VOTE
+      ex_ended(x);
+#endif
       x->now.noticed = stamp(x);
       if (!x->now.seen) /* the marker landed during the gate */
          x->now.seen = x->now.noticed;
@@ -276,9 +348,8 @@ enum ex_next ex_step(struct ex *x)
    if (!x->lost && x->preempts)
       answer_preempts(x);
 #ifdef GW_DDR_VOTE
-   if (!x->lost && !x->resetting && x->vote) { /* idle and parked; a reset that begins now waits for the next ex_step */
-      uint32_t index = x->vote;
-      x->vote = 0;
+   uint32_t index = !x->lost && !x->resetting ? next_vote(x) : 0;
+   if (index) { /* idle and parked; a reset that begins now waits for the next ex_step */
       x->os->unlock();
       enum hw_result voted = hw_ddr_vote(index);
       if (voted != HW_OK) { /* no job after a level nobody can prove */
@@ -286,6 +357,8 @@ enum ex_next ex_step(struct ex *x)
          hw_stop(0);
       }
       x->os->lock();
+      if (hw_ddr.result != HW_DDR_ACK) /* no vote will be sent again */
+         x->gov.on = x->gov.wanted = 0;
       if (voted != HW_OK)
          lose(x);
    }
@@ -372,6 +445,10 @@ int ex_reset_finish(struct ex *x)
       x->running = x->abandon = 0;
       x->preempts = 0;
       x->lost = 0;
+#ifdef GW_DDR_VOTE
+      if (!hw_ddr_high()) /* the reset did what the stop was asked for */
+         x->stop = 0;
+#endif
    } else
       lose(x);
    x->os->unlock();

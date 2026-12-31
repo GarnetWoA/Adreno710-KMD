@@ -48,7 +48,7 @@ static inline int gs_valid(const void *data, size_t size, struct gw_surface *s)
       return 0;
    memcpy(s, data, sizeof(*s));
    uint32_t cpp = gs_cpp(s->format);
-   if (s->magic != GW_SURFACE_MAGIC || s->flags & ~(GW_CACHED | GW_PRIMARY) || s->modifier || s->reserved || !cpp || !s->width || !s->height ||
+   if (s->magic != GW_SURFACE_MAGIC || s->flags & ~(GW_CACHED | GW_PRIMARY) || s->modifier || s->rotation > 4 || !cpp || !s->width || !s->height ||
        s->width > GS_MAX_DIM || s->height > GS_MAX_DIM)
       return 0;
    uint32_t align = cpp > 4 ? 16 * cpp : 64;

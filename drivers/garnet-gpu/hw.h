@@ -72,15 +72,23 @@ extern struct hw_fault hw_fault;
 enum hw_result hw_gate(void);
 
 #ifdef GW_DDR_VOTE
-/* Executor only, between jobs. Bandwidth index 2 to 4 at 345 MHz, anything else is 2. HW_BUSY: nothing sent. HW_LOST: no proof that the level is 2 or
- * the one asked for; then only hw_stop ends it.
+/* Executor only, between jobs. Level 2 to 4: that bandwidth index at 345 MHz. 5: 500 MHz, bandwidth 4. HW_295, HW_345: that clock at bandwidth 2, measured. Anything else is 2. HW_BUSY: nothing sent. HW_LOST: the level may be above the normal one;
+ * then only hw_stop ends it.
  * hw_recover and hw_retire go back to 2 themselves. hw_contain ends in hw_stop if it cannot take the pages out of reach. */
+enum { HW_295 = 295, HW_345 = 345 };
 enum { HW_DDR_ACK, HW_DDR_REFUSED /* nothing sent */, HW_DDR_FAILED };
 extern struct hw_ddr { uint32_t n /* tries */, asked, set /* 0 = unknown */, result, line; } hw_ddr;
 enum hw_result hw_ddr_vote(uint32_t index);
+/* Above the normal level, or unknown: it has to end. 295 and 345 MHz with the normal bus may stay for ever, so a vote between them that fails costs nothing but the next votes. */
+static inline int hw_ddr_high(void) { return hw_ddr.set != 2 && hw_ddr.set != HW_295 && hw_ddr.set != HW_345; }
+extern int hw_meter; /* measure the clock of jobs: costs some register reads for each */
+/* MHz measured while jobs ran above level 2, since the last vote. Written by the executor. */
+extern struct hw_clock { uint32_t samples, low, high, last; } hw_clock;
 /* PASSIVE, by the owner of the hardware (executor, or with it stopped or acknowledged), after hw_contain. Under 0.1 s. Takes the power from the GPU
  * without the GMU. 1 = proven off, and no DMA is left. 0 = only a restart ends it; if hw_contain had failed too, it stops Windows (0xe0475702). Either way the GPU is LOST until a restart. test: every step on disk. */
 int hw_stop(int test);
+/* Test, PASSIVE, with the executor stopped: a job of the driver that never ends, from the park root. 1 = it runs and the GPU is busy. hw_contain and hw_stop must follow. */
+int hw_hang(struct hw_info *c);
 void hw_save(void); /* PASSIVE, any thread but the executor: writes the trace that the owner of the GPU did not wait for */
 enum { HW_STOP_OFF = 1, HW_STOP_UNPROVEN };
 enum { HW_STOP_CX = 1, HW_STOP_HELD = 2, HW_STOP_WAS_ON = 4, HW_STOP_CLOCKED = 8, HW_STOP_GX_HALT = 16, HW_STOP_CX_HALT = 32, HW_STOP_STAYED = 64 };

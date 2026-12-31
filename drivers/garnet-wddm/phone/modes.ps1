@@ -41,6 +41,7 @@ public static class Md {
 '@
 $null = [Md]::SetProcessDPIAware(); $ok = $true
 Say "modes $([Md]::List(0))"; Say "raw $([Md]::List(2))"; Say "start $([Md]::Now())"
+if ([Md]::Now() -notlike '* o0 *') { throw 'the desktop is not in portrait: Settings, Display, orientation' }
 if ($Cycle) {
     $saved = [Md]::Saved()
     $d = "$PSScriptRoot\round$Cycle"

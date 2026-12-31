@@ -137,12 +137,18 @@ int gpu_copy(struct ex *x, const struct dp_fb *fb, uint64_t pa, const uint64_t *
    enum hw_result r = hw_park();
    if (r == HW_OK) {
       x->hw->wptr = wptr;
+#ifdef GW_DDR_VOTE
+      ex_began(x);
+#endif
       r = hw_publish(wptr);
       if (r == HW_OK) {
          issued = 1;
          int more = 1; /* one more look after the deadline: this thread may just not have run */
          while ((r = hw_gate()) == HW_BUSY && more)
             more = wait();
+#ifdef GW_DDR_VOTE
+         ex_ended(x);
+#endif
       }
    }
    int done = r == HW_OK && hw_marker() == x->token && faults == hw_fault.count;

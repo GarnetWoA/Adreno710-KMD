@@ -101,7 +101,7 @@ static int surfaces(void)
    REFUSED(s.magic = GW_MAGIC);
    REFUSED(s.flags = 4);
    REFUSED(s.modifier = 1);
-   REFUSED(s.reserved = 1);
+   REFUSED(s.rotation = 5);
    REFUSED(s.format = 70);
    REFUSED(s.width = 0);
    REFUSED(s.width = 0x40000040; s.pitch = 256);

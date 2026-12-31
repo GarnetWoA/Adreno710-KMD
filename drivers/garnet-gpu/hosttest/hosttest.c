@@ -102,6 +102,10 @@ static uint32_t *need(uint64_t cb, uint32_t iova) { return need_as(cb, iova, REA
 static uint32_t *cp(uint32_t iova, int write, uint32_t bit) { return need_as(0x3dc4000, iova, write | (R(0x3d02110) & bit ? PRIV : 0)); }
 static uint32_t hfis, hfi_last[4];
 static int mute; /* 1: the GMU is deaf, 2: takes the message and does not answer */
+static uint32_t ack_type = 1, reset_level, gmu_level[2]; /* perf, bus: what the GMU really holds */
+#ifdef GW_DDR_VOTE
+static uint64_t gx_ticks; static uint32_t gx_mhz = 345, gx_steal; /* counters of the GPU; ticks lost between two reads */
+#endif
 static void gmu_doorbell(void)
 {
    static uint32_t seq;
@@ -116,7 +120,11 @@ static void gmu_doorbell(void)
    c[10] = (r + ((n + 3) & ~3u)) % 0x400;
    if (mute) return;
    if (c[10] != c[11]) puts("HFI WRITE INDEX WRONG");
-   *need(0x3dc3000, q[1] + q[11] * 4) = 0x00010300 | (head & 0xff) | seq++ << 20;
+   if ((head & 0xff) == 0x1e && ack_type == 1) {
+      for (int i = 0; i < 2; i++) if (hfi_last[2 + i] != 0xff) gmu_level[i] = hfi_last[2 + i];
+      if (gmu_level[0] > 2 && gmu_level[1] < 4) { puts("500 MHZ WITHOUT ITS BUS LEVEL"); exit(9); }
+   }
+   *need(0x3dc3000, q[1] + q[11] * 4) = ack_type << 16 | 0x300 | (head & 0xff) | seq++ << 20;
    *need(0x3dc3000, q[1] + q[11] * 4 + 4) = head;
    *need(0x3dc3000, q[1] + q[11] * 4 + 8) = 0;
    q[11] = (q[11] + 4) % 0x400;
@@ -135,6 +143,7 @@ static void cp_run(uint32_t wptr)
       puts("");
       if (op == 0x3d) *cp(p[0], WRITE, 4) = p[2];
       if (op == 0x46) *cp(p[1], WRITE, 4) = p[3];
+      if (op == 0x3c && *cp(p[1], READ, 4) != p[3]) { R(0x3d00840) = 0x80000005; hold = 1; break; } /* CP_WAIT_REG_MEM: stays here */
       r += n + 1;
    }
    R(0x3d02018) = r;
@@ -147,6 +156,8 @@ uint32_t READ_REGISTER_ULONG(volatile ULONG *p)
    uint64_t at = (uintptr_t)p - MMIO_BASE;
    if (at >= 0x3d00000 && at < 0x3d40000 && at != 0x3d0f118 && !(R(0x3d9905c) >> 31)) { printf("GX READ WITHOUT POWER %llx\n", (unsigned long long)at); exit(9); }
    if (no_power && at >= 0x3d00000 && at < 0x3d99000 && at != 0x3d97000) { puts("CX READ WITHOUT CLOCK"); exit(9); }
+   if (at == 0x3d02600) v = (uint32_t)(gx_ticks += gx_steal);
+   if (at == 0x3d00c00) v = R(0x3d01400) == 1 && !R(0x3d02340) ? (uint32_t)(gx_ticks * gx_mhz * 10 / 192) : 0;
    if (cuts && at == 0x3d9905c && gx_back && !--gx_back) R(0x3d9905c) |= 1u << 31, v = *p;
 #endif
    if (fault_after && (uintptr_t)p - MMIO_BASE == fault_after) fault_after = 0, R(0x3dc4058) = R(0x3dc4058) == 0x200 ? 0x202 : R(0x3dc4058) | 1u << 31, R(0x3dc4060) = 0x1850000;
@@ -183,6 +194,7 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, uint32_t v)
    if (pa == 0x3d02020) halted = v == 3;
    if (pa == 0x3d02020 && v == 3) { hold = 1; *p = 1; return; } /* the request does not read back */
    if (pa == 0x3d0010c && v == 1) {
+      reset_level = gmu_level[0];
       if (!taken || !halted || !(R(0x3d0005c) & 1)) { puts("RESET WITHOUT HALT OR OOB"); exit(9); }
       for (uint32_t i = 0; i < sizeof(gpu_regs) / sizeof(gpu_regs[0]); i++) if (!(keeps_sqe && gpu_regs[i][0] == 0x2020)) R(0x3d00000 + gpu_regs[i][0]) = 0;
       R(0x3d00058) = R(0x3d0005c) = 0, fresh = 1; /* the reset also ends the bus halt (OBSERVED) */
@@ -534,17 +546,112 @@ static int second(struct hw_info *h)
 }
 #ifdef GW_DDR_VOTE
 static int voted(uint32_t before, uint32_t index) { return hfis == before + 1 && (hfi_last[0] & 0xfffff) == 0x41e && hfi_last[0] >> 28 == 1 && hfi_last[1] == 1 && hfi_last[2] == 0xff && hfi_last[3] == index && hw_ddr.set == index && !hw_ddr.result; }
+static int at_level(uint32_t perf, uint32_t bus, uint32_t set) { return gmu_level[0] == perf && gmu_level[1] == bus && hw_ddr.set == set && !hw_ddr.result; }
+static int timed_job(struct hw_info *h, uint32_t ticks) { int bad = hw_publish(h->wptr) != HW_OK; gx_ticks += ticks; return !bad && hw_gate() == HW_OK; }
+static int clock_test(struct hw_info *h)
+{
+   GET(hw_park(), HW_OK);
+   T(!hw_clock.samples); /* a new level begins a new measurement */
+   gx_mhz = 500; gx_ticks = 0xffffff00u; /* the low word wraps */
+   T(timed_job(h, 19200) && hw_clock.samples == 1 && hw_clock.last >= 499 && hw_clock.last <= 501);
+   T(hw_gate() == HW_OK && hw_clock.samples == 1); /* once per job */
+   for (int i = 0; i < 4; i++) T(timed_job(h, 4800)); /* short jobs add up */
+   T(hw_clock.samples == 2 && timed_job(h, 1000) && hw_clock.samples == 2); /* too short to say anything */
+   gx_mhz = 345; T(timed_job(h, 38400) && hw_clock.samples == 3 && hw_clock.low >= 344 && hw_clock.low <= 346 && hw_clock.high >= 499 && hw_clock.high <= 501);
+   gx_steal = 600; T(timed_job(h, 38400) && hw_clock.samples == 3); gx_steal = 0; /* interrupted between the two counters: dropped */
+   uint32_t w = writes;
+   T(hw_ddr_vote(2) == HW_OK); w = writes; T(timed_job(h, 38400) && writes == w + 1 && hw_ddr.set == 2); /* at 2 only the doorbell */
+   T(hw_ddr_vote(5) == HW_OK && !hw_clock.samples);
+   return 0;
+}
+/* The fixed 295 MHz trial: one message per step, the bus never above 2 on the way. */
+static int trial_295(struct hw_info *h)
+{
+   volatile uint32_t *q = hfi_mem, *mq = q + 18;
+   T(hw_ddr_vote(2) == HW_OK && at_level(2, 2, 2));
+   uint32_t n = hfis;
+   T(hw_ddr_vote(HW_345) == HW_OK && hfis == n + 1 && at_level(2, 2, HW_345) && hfi_last[2] == 2 && hfi_last[3] == 0xff && !hw_clock.samples);
+   gx_mhz = 345; T(timed_job(h, 19200) && hw_clock.samples == 1 && hw_clock.last >= 344 && hw_clock.last <= 346);
+   n = hfis; T(hw_ddr_vote(2) == HW_OK && hfis == n + 1 && at_level(2, 2, 2) && hfi_last[2] == 2);
+   n = hfis; T(hw_ddr_vote(HW_295) == HW_OK && hfis == n + 1 && at_level(1, 2, HW_295) && hfi_last[2] == 1 && hfi_last[3] == 0xff && !hw_clock.samples);
+   T(hw_ddr_vote(HW_295) == HW_OK && hfis == n + 1);
+   gx_mhz = 295; T(timed_job(h, 19200) && hw_clock.samples == 1 && hw_clock.last >= 294 && hw_clock.last <= 296);
+   n = hfis; T(hw_ddr_vote(HW_345) == HW_OK && hfis == n + 1 && at_level(2, 2, HW_345));
+   T(hw_ddr_vote(HW_295) == HW_OK && at_level(1, 2, HW_295));
+   n = hfis; T(hw_ddr_vote(2) == HW_OK && hfis == n + 1 && at_level(2, 2, 2));
+   T(hw_ddr_vote(HW_295 + 1) == HW_OK && hw_ddr_vote(HW_345 - 1) == HW_OK && hfis == n + 1); /* only these two */
+   /* mixed with the older levels: always through 2 */
+   T(hw_ddr_vote(5) == HW_OK); n = hfis; T(hw_ddr_vote(HW_295) == HW_OK && hfis == n + 3 && at_level(1, 2, HW_295));
+   n = hfis; T(hw_ddr_vote(4) == HW_OK && hfis == n + 2 && at_level(2, 4, 4));
+   n = hfis; T(hw_ddr_vote(HW_295) == HW_OK && hfis == n + 2 && at_level(1, 2, HW_295));
+   n = hfis; T(hw_ddr_vote(5) == HW_OK && hfis == n + 3 && at_level(3, 4, 5));
+   T(hw_ddr_vote(HW_295) == HW_OK);
+   /* no way back from 295: LOST, not taken for 345 */
+   uint32_t w = mq[11]; mq[11] = (w + 4) % 0x400; n = hfis;
+   T(hw_ddr_vote(HW_345) == HW_OK && !lost && hfis == n && hw_ddr.set == HW_295 && hw_ddr.result == HW_DDR_REFUSED); /* no harm: it stays there */
+   T(hw_ddr_vote(4) == HW_OK && hw_ddr_vote(5) == HW_OK && !lost && hfis == n && hw_ddr.set == HW_295); /* and never goes up from there */
+   mq[11] = w, hfi_mem = q, trace.line = 0;
+   /* the GMU says nothing: 295 or 345, the GPU goes on, nothing is sent again, and a reset still works */
+   uint32_t c10 = q[16], c11 = q[17];
+   mute = 2; n = hfis; T(hw_ddr_vote(HW_345) == HW_OK && !lost && hfis == n + 1 && hw_ddr.set == HW_295 && hw_ddr.result == HW_DDR_FAILED && hw_ddr.line && !trace.line);
+   T(hw_ddr_vote(HW_345) == HW_OK && hw_ddr_vote(2) == HW_OK && !lost && hfis == n + 1); mute = 0;
+   { int bad = one_job(h, 0x25); if (bad) return bad; }
+   GET(hw_recover(h), HW_OK); T(hfis == n + 1 && !lost);
+   { int bad = one_job(h, 0x26); if (bad) return bad; }
+   GET(hw_park(), HW_OK);
+   q[16] = c10, q[17] = c11, hfi_mem = q, mq[10] = mq[11], trace.line = 0; R(0x3d7e648) &= ~1u;
+   T(hw_ddr_vote(2) == HW_OK && at_level(2, 2, 2) && hw_ddr_vote(HW_295) == HW_OK && at_level(1, 2, HW_295));
+   hw_meter = 0; T(timed_job(h, 19200) && !hw_clock.samples); hw_meter = 1; /* the normal state is not measured */
+   /* a hung job at 295: back at 345 before the reset touches the GPU */
+   GET(hw_install(1), HW_OK);
+   hold = 1; h->wptr += 5;
+   T(hw_publish(h->wptr) == HW_OK);
+   R(0x3d00840) = 0x80000005;
+   n = hfis; T(hw_ddr_vote(2) == HW_BUSY && hfis == n && hw_ddr.set == HW_295);
+   reset_level = 0;
+   GET(hw_recover(h), HW_OK);
+   T(hfis == n + 1 && at_level(2, 2, 2) && reset_level == 2);
+   int bad = one_job(h, 0x24); if (bad) return bad;
+   GET(hw_park(), HW_OK);
+   gx_mhz = 345;
+   return 0;
+}
 static int votes(struct hw_info *h)
 {
    volatile uint32_t *q = hfi_mem;
    uint32_t n = hfis, tries;
-   static const uint32_t none[] = {2, 0, 1, 5, 6, 8, 0xff, 0xffffffff};
+   static const uint32_t none[] = {2, 0, 1, 7, 6, 8, 0xff, 0xffffffff};
+   hw_meter = 1;
    for (int i = 0; i < 8; i++) T(hw_ddr_vote(none[i]) == HW_OK && hfis == n && !hw_ddr.n); /* already at 2 */
    for (int i = 0; i < 300; i++) { /* the queue wraps */
       n = hfis; T(hw_ddr_vote(3 + (i & 1)) == HW_OK && voted(n, 3 + (i & 1)));
    }
    n = hfis; T(hw_ddr_vote(7) == HW_OK && voted(n, 2)); /* refused values go back to normal */
    n = hfis; T(hw_ddr_vote(4) == HW_OK && voted(n, 4));
+   /* 500 MHz: the bus first on the way up and last on the way down, one message each */
+   n = hfis; T(hw_ddr_vote(2) == HW_OK && voted(n, 2));
+   n = hfis; T(hw_ddr_vote(5) == HW_OK && hfis == n + 2 && at_level(3, 4, 5) && hfi_last[2] == 3 && hfi_last[3] == 0xff);
+   T(hw_ddr_vote(5) == HW_OK && hfis == n + 2);
+   n = hfis; T(hw_ddr_vote(2) == HW_OK && hfis == n + 2 && at_level(2, 2, 2) && hfi_last[3] == 2);
+   T(hw_ddr_vote(3) == HW_OK); n = hfis; T(hw_ddr_vote(5) == HW_OK && hfis == n + 2 && at_level(3, 4, 5));
+   n = hfis; T(hw_ddr_vote(4) == HW_OK && hfis == n + 1 && at_level(2, 4, 4) && hfi_last[2] == 2);
+   n = hfis; T(hw_ddr_vote(5) == HW_OK && hfis == n + 1 && at_level(3, 4, 5));
+   n = hfis; T(hw_ddr_vote(3) == HW_OK && hfis == n + 2 && at_level(2, 3, 3));
+   int bad = trial_295(h); if (bad) return bad;
+   T(hw_ddr_vote(5) == HW_OK);
+   bad = clock_test(h); if (bad) return bad;
+   /* a hung job at 500 MHz: down before the reset touches the GPU */
+   GET(hw_install(1), HW_OK);
+   hold = 1; h->wptr += 5;
+   T(hw_publish(h->wptr) == HW_OK);
+   R(0x3d00840) = 0x80000005;
+   n = hfis; T(hw_ddr_vote(2) == HW_BUSY && hfis == n && hw_ddr.set == 5);
+   reset_level = 0;
+   GET(hw_recover(h), HW_OK);
+   T(hfis == n + 2 && at_level(2, 2, 2) && reset_level == 2);
+   bad = one_job(h, 0x20); if (bad) return bad;
+   GET(hw_park(), HW_OK);
+   T(hw_ddr_vote(4) == HW_OK);
    /* a job runs: nothing is sent, also not back; the reset that ends it puts 2 back */
    GET(hw_install(1), HW_OK);
    hold = 1; h->wptr += 5;
@@ -553,7 +660,7 @@ static int votes(struct hw_info *h)
    n = hfis; T(hw_ddr_vote(3) == HW_BUSY && hw_ddr_vote(2) == HW_BUSY && hfis == n && hw_ddr.set == 4 && !lost);
    GET(hw_recover(h), HW_OK);
    T(voted(n, 2));
-   int bad = one_job(h, 0x21); if (bad) return bad;
+   bad = one_job(h, 0x21); if (bad) return bad;
    GET(hw_park(), HW_OK);
    n = hfis; GET(hw_recover(h), HW_OK); T(hfis == n); /* at 2: a reset sends nothing */
    /* stop, then the next image of the same boot */
@@ -591,6 +698,10 @@ static int votes(struct hw_info *h)
    n = hfis; T(hw_ddr_vote(4) == HW_LOST && lost && hfis == n + 1 && hw_ddr.result == HW_DDR_FAILED && hw_ddr.line && !hw_ddr.set);
    T(hw_ddr_vote(2) == HW_LOST && hw_publish(1) == HW_LOST);
    T(hw_recover(&g) == HW_LOST && hfis == n + 1 && lost); /* the reset works, the level stays unknown */
+   /* an answer that is no acknowledgement proves nothing, and no job follows */
+   q[16] = c10, q[17] = c11, hfi_mem = q, hw_ddr.set = 2, mute = 0, lost = 0, trace.line = 0; mq[10] = mq[11]; R(0x3d7e648) &= ~1u; ack_type = 2;
+   n = hfis; T(hw_ddr_vote(4) == HW_LOST && lost && hfis == n + 1 && !hw_ddr.set);
+   ack_type = 1;
    /* a GMU that is really gone: the reset says LOST */
    R(0x3d7e070) = 0; T(hw_recover(&g) == HW_LOST && hfis == n + 1);
    return 0;
@@ -621,9 +732,19 @@ static int stops(struct hw_info *h)
       return 0;
    }
    GET(hw_install(1), HW_OK);
-   hold = 1; h->wptr += 5;
-   T(hw_publish(h->wptr) == HW_OK);
-   R(0x3d00840) = 0x80000005;
+   if (is("unborn")) { /* the CP never takes the job */
+      hold = 1;
+      T(!hw_hang(h));
+      return 0;
+   }
+   if (is("live")) { /* the driver's own endless job: runs from the park root, without a client */
+      T(hw_hang(h) && hold && hw_gate() == HW_BUSY && R(0x3dc4020) == (uint32_t)ctx_pa);
+      T(!hw_hang(h)); /* not on top of a job */
+   } else {
+      hold = 1; h->wptr += 5;
+      T(hw_publish(h->wptr) == HW_OK);
+      R(0x3d00840) = 0x80000005;
+   }
    mute = contain = stuck = 1;
    uint32_t n = hfis, want = HW_STOP_CX | HW_STOP_HELD | HW_STOP_WAS_ON | HW_STOP_CLOCKED | HW_STOP_GX_HALT | HW_STOP_CX_HALT | HW_STOP_STAYED;
    int off = 1;
@@ -640,7 +761,7 @@ static int stops(struct hw_info *h)
    if (is("retire")) hw_retire(h);
    else if (is("recover")) { T(hw_recover(h) == HW_LOST); hw_contain(); hw_stop(0); }
    else if (is("open")) { gx_stuck = 1, off = 0, want &= ~HW_STOP_STAYED, R(0x3d97000) = 0x80000000; hw_contain(); T(bugs == 1); bugs = 0; } /* root not switched */
-   else { hw_contain(); lost = 0; hw_stop(is("test")); }
+   else { hw_contain(); lost = 0; hw_stop(is("test") || is("live")); }
    T(!bugs);
    if (!flip_at) {
       T(hw_stopped.result == (off ? HW_STOP_OFF : HW_STOP_UNPROVEN) && hw_stopped.was == want && hw_stopped.step == 8 && hfis == n);

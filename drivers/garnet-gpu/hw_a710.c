@@ -512,6 +512,10 @@ static int hfi(const uint32_t *msg, uint32_t n)
    barrier(NULL);
    NEED(mq[11] != r && r < 0x400, 1);
    NEED(ack[r] >> 8 & 0xff, 3);
+#ifdef GW_DDR_VOTE
+   NEED(ack[r] >> 16 & 0xf, 1); /* HFI_MSG_ACK */
+#endif
+#line 423
    NEED(ack[(r + 1) % 0x400], msg[0]);
    NEED(ack[(r + 2) % 0x400], 0);
    mq[10] = (r + 4) % 0x400;
@@ -1413,10 +1417,62 @@ enum hw_result hw_install(uint32_t slot)
    return root(slot) ? HW_OK : lose();
 }
 
+#ifdef GW_DDR_VOTE
+/* The real clock: cycles of the GPU against its 19.2 MHz counter, from the doorbell of a job to the look that finds it idle. Only above level 2. */
+struct hw_clock hw_clock;
+int hw_meter;
+static struct { int on; uint32_t cycles, ticks; uint64_t sum_cycles; uint32_t sum_ticks; } meter;
+static int meter_read(uint32_t *cycles, uint32_t *ticks)
+{
+   for (int i = 0; i < 3; i++) {
+      uint32_t from = rd(GPU, 0x2600);
+      *cycles = rd(GPU, 0xc00);
+      uint32_t width = rd(GPU, 0x2600) - from;
+      *ticks = from + width / 2;
+      if (width <= 38) /* 2 us; more: something ran in between */
+         return 1;
+   }
+   return 0;
+}
+static void meter_begin(void)
+{
+   meter.on = 0;
+   if (!hw_meter || hw_ddr.set <= 2 || !powered())
+      return;
+   wr(GPU, 0x1400, 1); /* RBBM_PERFCTR_CNTL */
+   wr(GPU, 0x2340, 0); /* CP_PERFCTR_CP_SEL_0: ALWAYS_COUNT */
+   meter.on = meter_read(&meter.cycles, &meter.ticks);
+}
+static void meter_end(void)
+{
+   uint32_t cycles, ticks;
+   if (!meter.on)
+      return;
+   meter.on = 0;
+   if (!meter_read(&cycles, &ticks) || (ticks -= meter.ticks) < 1920 || ticks >= 19200000 * 2) /* 0.1 ms: 1 us at each end is 2 % */
+      return;
+   meter.sum_cycles += (uint32_t)(cycles - meter.cycles);
+   if ((meter.sum_ticks += ticks) < 19200) /* a sample is 1 ms or more of busy time */
+      return;
+   uint32_t mhz = (uint32_t)min(meter.sum_cycles * 192 / (meter.sum_ticks * 10ull), 65535);
+   meter.sum_cycles = meter.sum_ticks = 0;
+   hw_clock.last = mhz;
+   if (!hw_clock.samples || mhz < hw_clock.low)
+      hw_clock.low = mhz;
+   if (mhz > hw_clock.high)
+      hw_clock.high = mhz;
+   hw_clock.samples++;
+}
+#endif
+#line 1183
 enum hw_result hw_publish(uint32_t wptr)
 {
    if (!up || lost)
       return HW_LOST;
+#ifdef GW_DDR_VOTE
+   meter_begin();
+#endif
+#line 1187
    barrier(NULL);
    wr(GPU, 0x201c, wptr);
    return HW_OK;
@@ -1517,15 +1573,20 @@ enum hw_result hw_gate(void)
       return lose();
    if (!idle())
       return HW_BUSY;
+#ifdef GW_DDR_VOTE
+   meter_end();
+#endif
+#line 1287
    return user_fault() && gate() ? HW_OK : lose(); /* again: the job may have faulted since the first look */
 }
 
 #ifdef GW_DDR_VOTE
-/* Bandwidth index of the GMU at run time; the frequency stays as it is (0xff). hfi() has no lock: only on the executor thread, or with it stopped or acknowledged.
+/* Level of the GMU at run time: 2 to 4 = bandwidth index at 345 MHz, 5 = 500 MHz with bandwidth 4, HW_295 and HW_345 = that clock with bandwidth 2; one message changes one of the two (0xff). hfi() has no lock: only on the executor thread, or with it stopped or acknowledged.
  * hfi_mem NULL = no more votes in this image: a queue with anything left in it can no longer pair a message with its answer. */
 struct hw_ddr hw_ddr = {.set = 2};
-static int ddr_send(uint32_t index) /* 0: the index is unknown, or stays above 2 with no way down */
+static int ddr_send(uint32_t index) /* one step. 0: the level is unknown, or stays high with no way down */
 {
+   const int harmless = !hw_ddr_high() && (index == 2 || index > 5); /* whatever the answer, the clock is 295 or 345 MHz */
    hw_ddr.asked = index;
    hw_ddr.line = 0;
    hw_ddr.result = HW_DDR_REFUSED;
@@ -1533,27 +1594,39 @@ static int ddr_send(uint32_t index) /* 0: the index is unknown, or stays above 2
    if (!cq || cq[10] != cq[11] || mq[10] != mq[11] || rd(CM3, 0x648) & 1) {
       hfi_mem = NULL;
       hw_ddr.n++;
-      return hw_ddr.set == 2;
+      return !hw_ddr_high();
    }
    /* Sequence number from the queue position: never one of the bring-up, and an old answer cannot match. */
-   const uint32_t msg[] = {0x1000041eu | (cq[11] / 4 & 0xff) << 20, 1, 0xff, index};
+   const uint32_t clock = index == 5 ? 3 : index == HW_295 ? 1 : index == HW_345 || hw_ddr.set >= 5 ? 2 : 0xff;
+   const uint32_t msg[] = {0x1000041eu | (cq[11] / 4 & 0xff) << 20, 1, clock, clock == 0xff ? index : 0xff};
    hfi_fast = 1;
    int ok = hfi(msg, 4);
    hw_ddr.result = ok ? HW_DDR_ACK : HW_DDR_FAILED;
-   hw_ddr.set = ok ? index : 0;
+   hw_ddr.set = ok ? index : harmless ? HW_295 : 0;
    if (!ok) {
       hw_ddr.line = trace.line;
       hfi_mem = NULL;
+      if (harmless)
+         trace.line = 0; /* the GPU goes on: the next failure is a new one */
    }
    barrier(NULL); /* the executor may be reading for the log */
    hw_ddr.n++;
-   return ok;
+   return ok || harmless;
+}
+/* The bus rises before the clock and falls after it. */
+static int ddr_go(uint32_t index)
+{
+   if ((index > 5) != (hw_ddr.set > 5) && index != 2 && hw_ddr.set != 2 && !ddr_go(2)) /* the 295 MHz trial starts and ends at 2 */
+      return 0;
+   if ((hw_ddr.set == 5) != (index == 5) && hw_ddr.set != 4 && !ddr_send(4))
+      return 0;
+   return index == hw_ddr.set || ddr_send(index);
 }
 enum hw_result hw_ddr_vote(uint32_t index)
 {
    if (!up || lost)
       return HW_LOST;
-   if (index < 2 || index > 4) /* the range of the vendor at 345 MHz */
+   if ((index < 2 || index > 5) && index != HW_295 && index != HW_345)
       index = 2;
    if (index == hw_ddr.set)
       return HW_OK;
@@ -1561,7 +1634,9 @@ enum hw_result hw_ddr_vote(uint32_t index)
       return lose();
    if (!idle())
       return HW_BUSY;
-   return ddr_send(index) && !lost ? HW_OK : lose();
+   RtlZeroMemory(&meter, sizeof(meter));
+   RtlZeroMemory(&hw_clock, sizeof(hw_clock));
+   return ddr_go(index) && !lost ? HW_OK : lose();
 }
 
 /* The GPU without power, and no answer of the GMU needed: gen7_gmu_pwrctrl_suspend() of KGSL, then gdsc_disable() of gdsc-regulator.c.
@@ -1657,6 +1732,26 @@ int hw_stop(int test)
       KeBugCheckEx(0xe0475702, s->was, s->gdsc[0], s->gdsc[1], s->step);
    return s->result == HW_STOP_OFF;
 }
+int hw_hang(struct hw_info *c)
+{
+   static const uint32_t w[] = {
+      0x703d8003, SCRATCH_IOVA + TEST_AT, 0, 1,                               /* CP_MEM_WRITE */
+      0x70bc8006, 0x13, SCRATCH_IOVA + TEST_AT + 4, 0, 1, 0xffffffff, 16,     /* CP_WAIT_REG_MEM: memory == 1, which nobody writes */
+   };
+   uint32_t at;
+   if (hw_park() != HW_OK || gg_ring_reserve(c->ring, c->wptr, &c->wptr, ARRAYSIZE(w), &at))
+      return 0;
+   *scratch(TEST_AT) = *scratch(TEST_AT + 4) = 0;
+   for (uint32_t i = 0; i < ARRAYSIZE(w); i++)
+      c->ring[at + i] = w[i];
+   if (hw_publish(c->wptr) != HW_OK)
+      return 0;
+   for (int i = 0; i < 100 && *scratch(TEST_AT) != 1; i++)
+      sleep_ms();
+   for (int i = 0; i < 10; i++) /* it stays */
+      sleep_ms();
+   return *scratch(TEST_AT) == 1 && hw_gate() == HW_BUSY;
+}
 #define GIVE_UP() (hw_contain(), (void)hw_stop(0))
 #else
 #define GIVE_UP() hw_contain()
@@ -1668,6 +1763,9 @@ enum hw_result hw_recover(struct hw_info *c)
       return HW_LOST;
    lost = 1; /* until proven otherwise */
 #ifdef GW_DDR_VOTE
+   meter.on = 0;
+   if (hw_ddr.set != 2 && (!gmu_well() || !ddr_go(2))) /* first: the level may be what hung it. No reset at a level nobody can lower: the caller ends it with hw_stop */
+      return lose();
    recover_until = KeQueryInterruptTime() + 12000000; /* 1.2 s; it takes 0.4 */
    int reset = hw_reset(c, GG_RESET_HUNG);
    recover_until = 0;
@@ -1677,10 +1775,6 @@ enum hw_result hw_recover(struct hw_info *c)
 #endif
       return lose();
    trace.line = 0; /* the next failure is a new one */
-#ifdef GW_DDR_VOTE
-   if (hw_ddr.set != 2 && !ddr_send(2))
-      return lose(); /* the GPU works, but at a level nobody can lower: the caller ends it with hw_stop */
-#endif
 #line 1298
    persist();
    lost = 0;
@@ -1722,7 +1816,7 @@ void hw_retire(struct hw_info *c)
 {
    enum hw_result r = HW_LOST;
 #ifdef GW_DDR_VOTE
-   int looks = hw_ddr.set == 2 ? 500 : 30; /* nobody watches the temperature any more */
+   int looks = hw_ddr_high() ? 30 : 500; /* nobody watches the temperature any more */
 #else
    enum { looks = 500 };
 #endif

@@ -9,6 +9,7 @@ source "$D/par.sh"
 key0=$(cd "$D/../.." && . "$D/testkey.sh" && echo "$key")
 # Fast failures first: the packaged log reader on a full log, then every variant of kmd.c without mutants.
 pwsh -NoProfile -File "$D/test_log.ps1"
+pwsh -NoProfile -File "$D/phone/test-clock.ps1"
 BASE=1 bash "$D/test_kmd.sh" >"$O/base.txt" 2>&1 || { tail -5 "$O/base.txt"; echo "kmd.c baseline failed"; exit 1; }
 CC=(clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
 run() { "${CC[@]}" -I"$D" "$@" "$D/../garnet-gpu/core.c" -o "$O/t" && "$O/t"; }
@@ -105,16 +106,47 @@ run "$D/exec.c" "$D/test_exec.c" -DGW_DDR_VOTE
 ev() { mutant "$1" exec.c test_exec.c "$2" -DGW_DDR_VOTE; }
 ev 'reset without acknowledgement touches the GPU' 's/^   if (!acked) .*/   if (0)/'
 ev 'vote during a job' '/^enum ex_next ex_step/,/^}/s/^   if (x->running) {/   if (x->vote) { hw_ddr_vote(x->vote); x->vote = 0; }\n   if (x->running) {/'
-ev 'vote under the lock' '/x->vote = 0;/,/x->os->lock();/{s/x->os->unlock();/;/;s/x->os->lock();/;/;}'
-ev 'vote repeated' 's/^      x->vote = 0;/      ;/'
+ev 'vote under the lock' '/^   uint32_t index = .*next_vote/,/x->os->lock();/{s/x->os->unlock();/;/;s/x->os->lock();/;/;}'
+ev 'vote repeated' '/^static uint32_t next_vote/,/^}/s/^   x->vote = 0;/   ;/'
 ev 'vote during a reset' 's/x->acked = 1;/{ x->acked = 1; if (x->vote) hw_ddr_vote(x->vote); }/'
+ev 'auto: never slower' 's/return slow ? HW_345 : HW_295;/return slow ? HW_345 : 0;/'
+ev 'auto: never faster' 's/return slow ? HW_345 : HW_295;/return slow ? 0 : HW_295;/'
+ev 'auto: down at once' 's/slow ? g->hz \/ 5 : g->hz)/slow ? g->hz \/ 5 : 0)/'
+ev 'auto: up at once' 's/slow ? g->hz \/ 5 : g->hz)/slow ? 0 : g->hz)/'
+ev 'auto: steady load swings' 's/load < 20/load < 45/'
+ev 'auto: a pause adds up' 's/ ? g->held + window : 0;/ ? g->held + window : g->held;/'
+ev 'auto: a change is not a fresh start' '/^static uint32_t next_vote/,/^}/s/^   g->held = 0;/   ;/'
+ev 'auto: idle time delays the rise' '/^static uint32_t next_vote/,/^}/s/^   g->at = now;/   ;/'
+ev 'auto: busy time never forgotten' '/^static uint32_t next_vote/,/^}/s/^   g->busy = 0;/   ;/'
+ev 'auto: jobs not counted' '/^static int start/,/^}/s/ex_began(x);/;/'
+ev 'auto: end of jobs not counted' '/^enum ex_next ex_step/,/^}/s/ex_ended(x);/;/'
+ev 'auto: goes on after another vote' 's/.on = index == EX_AUTO/.on = g->on || index == EX_AUTO/'
+ev 'auto: goes on after a recovery' 's/^   if (g->on \&\& hw_ddr.set != HW_295 \&\& .*/   if (0)/'
+ev 'auto: tried again after a recovery' 's/^      g->on = g->wanted = 0;/      g->on = 0;/'
+ev 'auto: on again after a reset' 's/^   x->gov.wanted = 0;/   ;/'
+ev 'auto: goes on without the GMU' 's/^      if (hw_ddr.result != HW_DDR_ACK) .*/      if (0)/'
+ev 'auto: does not start by itself' 's/if (!index \&\& g->wanted/if (0 \&\& g->wanted/'
+ev 'auto: ends a trial' 's/ \&\& g->wanted \&\& !g->on \&\& hw_ddr.set == 2)/ \&\& g->wanted \&\& !g->on)/'
+ev 'auto: forgotten after a trial' 's/{.wanted = g->wanted, /{/'
+ev 'auto: waiting start dropped' 's/if (x->vote > 2 \&\& x->vote <= 5)/if (x->vote != 2)/'
+ev 'auto: every vote' 's/.on = index == EX_AUTO/.on = 1/'
 ev 'job after a failed vote' 's|if (voted != HW_OK)|if (0)|'
 ev 'no stop after a failed vote' 's/^      if (voted != HW_OK) {.*/      if (0) {/'
+ev 'raise from before a reset' 's/seen == x->votes_over ? index : 2/index/'
+ev 'every raise refused' 's/seen == x->votes_over ? index : 2/2/'
+ev 'reset not counted' 's/^   x->votes_over++;/   ;/'
+ev 'normal state cut' 's/x->stop = hw_ddr_high();/x->stop = hw_ddr.set != 2;/'
+ev 'cut asked for after the reset' 's/x->stop = hw_ddr_high();/x->stop = 1;/'
+ev 'recovered GPU cut' 's/if (!hw_ddr_high()) .*/if (0)/'
+ev 'cut dropped at an unproven level' 's/if (!hw_ddr_high()) .*/if (1)/'
+ev 'waiting raise survives a reset' '/^void ex_vote_over/,/^}/s/x->vote = 2;/;/'
 ev 'emergency during a reset' 's/else if (x->stop) {/if (x->stop) {/'
 ev 'emergency repeated' 's/^      x->stop = 0;/      ;/'
 ev 'job goes on after the stop' '/^      hw_stop(0);/,/lose(x);/s/lose(x);/;/'
 ev 'no stop after a failed reset' '/^int ex_reset_finish/,/^}/s/hw_stop(0);/;/'
 run "$D/copy.c" "$D/test_copy.c" "$D/exec.c" "$D/display.c" "${nommu[@]}" -DGW_DDR_VOTE
+mutant 'copies are no load' copy.c test_copy.c 's/ex_began(x);/;/' "$D/exec.c" "$D/display.c" "${nommu[@]}" -DGW_DDR_VOTE
+mutant 'end of a copy not counted' copy.c test_copy.c 's/ex_ended(x);/;/' "$D/exec.c" "$D/display.c" "${nommu[@]}" -DGW_DDR_VOTE
 mutant 'no stop after a dead copy' copy.c test_copy.c 's/hw_stop(0);/;/' "$D/exec.c" "$D/display.c" "${nommu[@]}" -DGW_DDR_VOTE
 run "$D/copy.c" "$D/test_copy.c" "$D/exec.c" "$D/display.c" "${nommu[@]}" -DGW_SCALED
 cs() { mutant "$1" copy.c test_copy.c "$2" "$D/exec.c" "$D/display.c" "${nommu[@]}" -DGW_SCALED; }

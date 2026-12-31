@@ -185,15 +185,16 @@ static const struct ex_os os = {lock, unlock, notify, NULL, qpc};
 
 /* Job timing, off unless HKLM\SOFTWARE\GarnetWddm has DWORD Timing != 0 at start. Saved as value Times. */
 static struct ex_times *times;
-static int timing_wanted(void)
+static int switched_on(PCWSTR value) /* DWORD in HKLM\SOFTWARE\GarnetWddm */
 {
    DECLARE_CONST_UNICODE_STRING(path, L"\\Registry\\Machine\\SOFTWARE\\GarnetWddm");
-   DECLARE_CONST_UNICODE_STRING(name, L"Timing");
+   UNICODE_STRING name;
    OBJECT_ATTRIBUTES oa;
    HANDLE key;
    struct { KEY_VALUE_PARTIAL_INFORMATION i; ULONG more; } v;
    ULONG got, on = 0;
 
+   RtlInitUnicodeString(&name, value);
    InitializeObjectAttributes(&oa, (PUNICODE_STRING)&path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_QUERY_VALUE, &oa)))
       return 0;
@@ -250,8 +251,8 @@ static uint32_t ddr_poll(void);
 static void ddr_log(void);
 static void ddr_guard(void);
 static int stop_test(void);
-static int ddr_ok(void);
-static int ddr_same(void);
+static uint64_t ddr_ms(void);
+static void ddr_ask(uint32_t vote);
 #endif
 /* Saves the log every second, also while the GPU is never idle; the registry may be slow, so not on the executor. */
 static KSTART_ROUTINE logger;
@@ -276,7 +277,7 @@ static void logger(PVOID unused)
       save_journal();
 #ifdef GW_DDR_VOTE
       if (vote) { /* after the save: if the vote hangs, the last line on disk names it. The save may take long: look again. */
-         ex_vote(&A.ex, vote == 2 || (ddr_ok() && ddr_same()) ? vote : 2);
+         ddr_ask(vote);
          KeSetEvent(&A.wake, IO_NO_INCREMENT, FALSE);
       }
 #endif
@@ -320,6 +321,9 @@ static KSTART_ROUTINE executor;
 static void executor(PVOID unused)
 {
    LARGE_INTEGER second = {.QuadPart = -10000000};
+#ifdef GW_DDR_VOTE
+   LARGE_INTEGER tenth = {.QuadPart = -1000000};
+#endif
    int was_lost = 0, polls = 0;
    uint32_t faults = 0;
 
@@ -365,6 +369,11 @@ static void executor(PVOID unused)
       if (A.ex.lost && !was_lost)
          note(L_LOST, A.ex.token, A.ex.last_completed, A.ex.last_accepted);
       was_lost = A.ex.lost;
+#ifdef GW_DDR_VOTE
+      if (A.ex.gov.on && hw_ddr.set == HW_345) /* an idle GPU has to be looked at to slow down */
+         KeWaitForSingleObject(&A.wake, Executive, KernelMode, FALSE, &tenth);
+      else
+#endif
       KeWaitForSingleObject(&A.wake, Executive, KernelMode, FALSE, &second);
    }
    PsTerminateSystemThread(STATUS_SUCCESS);
@@ -428,6 +437,10 @@ static void retire_gpu(void)
    if (A.started) {
 #ifdef GW_DDR_VOTE
       if (test) {
+         if (test == 2) {
+            int live = hw_hang(&A.hw);
+            note(L_DISPLAY, 61, live, ddr_ms());
+         }
          hw_contain();
          hw_stop(1);
       } else
@@ -542,12 +555,13 @@ static void temp_stop(void)
 
 #ifdef GW_DDR_VOTE
 /* GPU bandwidth vote, a measurement: does it raise the DDR speed of the whole system? HKLM\SOFTWARE\GarnetWddm\Ddr (volatile), DWORD DdrVote = index | seconds << 16:
- * index 3 or 4 for 1 to 600 s, anything else = 2, the normal one. Only a change counts: a value left from before the start of the driver does nothing. */
+ * index 3 or 4 for 1 to 600 s, 5 (500 MHz) for 1 to 60 s, 295 or 345 (that clock, index 2, measured) for exactly 10 s, EX_AUTO (295 or 345 by load) for 1 to 60 s, anything else = 2, the normal one: 295 or 345 by load, not measured nor logged. Only a change counts: a value left from before the start of the driver does nothing. */
 #define DDR_HOT 700  /* 0.1 C: back to 2 by a vote (user: one level down at 70 C) */
 #define DDR_STOP 800 /* the vote did not help: hw_stop */
 #define DDR_OLD 30000000   /* 3 s without a new temperature: back to 2 */
 #define DDR_STALE 50000000 /* 5 s: hw_stop */
-static struct { ULONG raw; uint32_t index, logged; int primed, guarded, stop_logged; volatile uint64_t until; volatile LONG resets; LONG polled; } ddr = {.index = 2};
+#define DDR_LATE 50000000  /* 5 s and still not back at 2, whatever holds the vote up: hw_stop. Windows ends a hung job of its own after 2 */
+static struct { ULONG raw; uint32_t index, logged; int primed, guarded, stop_logged; volatile uint64_t until; uint32_t polled; uint64_t due /* since when the level should be 2 */; } ddr = {.index = 2};
 static uint64_t ddr_ms(void) { return KeQueryInterruptTime() / 10000 << 32; }
 static NTSTATUS ddr_read(PWSTR name, ULONG *value)
 {
@@ -557,15 +571,14 @@ static NTSTATUS ddr_read(PWSTR name, ULONG *value)
           .Name = name, .EntryContext = value, .DefaultType = REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT}, {0}
       }, NULL, NULL);
 }
-/* DWORD StopTest = 1 in the same key: the stop of the driver ends the GPU with hw_stop, as if the GMU were dead. No GPU until a restart. */
+/* DWORD StopTest = 1 in the same key: the stop of the driver ends the GPU with hw_stop, as if the GMU were dead. No GPU until a restart.
+ * 2: the same under an endless job of the driver. One of Windows cannot be there: Windows resets the GPU before it stops the driver. */
 static int stop_test(void)
 {
    ULONG on = 0;
-   return NT_SUCCESS(ddr_read(L"StopTest", &on)) && on == 1;
+   return NT_SUCCESS(ddr_read(L"StopTest", &on)) && on <= 2 ? (int)on : 0;
 }
 static uint64_t ddr_age(uint64_t at) { uint64_t f = (uint64_t)T.at; return at > f ? at - f : 0; }
-/* No reset since the logger read the switch. A reset after this look clears ddr.until, and the executor sees that. */
-static int ddr_same(void) { return InterlockedCompareExchange(&ddr.resets, 0, 0) == ddr.polled; }
 /* May the level be above 2 right now? */
 static int ddr_ok(void)
 {
@@ -573,19 +586,26 @@ static int ddr_ok(void)
    uint64_t at = KeQueryInterruptTime();
    return t > 0 && t < DDR_HOT && ddr_age(at) <= DDR_OLD && at < ddr.until;
 }
-/* Executor, before every step, at least once per second: the way down does not need the logger, and the last one not the GMU. */
+/* A reset since ddr_poll looked: 2. */
+static void ddr_ask(uint32_t vote) { ex_raise(&A.ex, ddr_ok() ? vote : 2, ddr.polled); }
+/* Executor, before every step, at least once per second: the way down does not need the logger, and the last one not the GMU. 295 and 345 MHz are not above
+ * the normal level: nothing to guard. */
 static void ddr_guard(void)
 {
-   if ((hw_ddr.set != 2 || A.ex.vote) && !ddr_ok()) {
+   if ((hw_ddr_high() || A.ex.vote) && !ddr_ok()) {
       ex_unvote(&A.ex);
-      if (hw_ddr.set != 2)
+      if (hw_ddr_high())
          ex_vote(&A.ex, 2);
    }
-   if (hw_ddr.set == 2 || ddr.guarded)
+   uint64_t at = KeQueryInterruptTime();
+   if (!hw_ddr_high())
+      ddr.due = ddr.guarded = 0;
+   else if (!ddr.due && !ddr_ok()) /* kept until 2 is proven, also if it cools down meanwhile */
+      ddr.due = at;
+   if (!hw_ddr_high() || ddr.guarded)
       return;
    LONG t = InterlockedCompareExchange(&T.current, 0, 0);
-   uint64_t at = KeQueryInterruptTime();
-   uint32_t why = t >= DDR_STOP ? 5 : ddr_age(at) > DDR_STALE ? 6 : 0;
+   uint32_t why = t >= DDR_STOP ? 5 : ddr_age(at) > DDR_STALE ? 6 : ddr.due && at - ddr.due > DDR_LATE ? 7 : 0;
    if (!why)
       return;
    ddr.guarded = 1;
@@ -595,7 +615,7 @@ static void ddr_guard(void)
 static uint32_t ddr_poll(void) /* logger, once per second: the index to vote for, 0 = no change */
 {
    ULONG raw = 2;
-   ddr.polled = InterlockedCompareExchange(&ddr.resets, 0, 0);
+   ddr.polled = ex_vote_seen(&A.ex);
    NTSTATUS s = ddr_read(L"DdrVote", &raw);
    uint64_t at = KeQueryInterruptTime();
    uint32_t why = 0, index = ddr.index;
@@ -610,7 +630,13 @@ static uint32_t ddr_poll(void) /* logger, once per second: the index to vote for
       ddr.raw = raw;
       ddr.until = at + seconds * 10000000ull;
       why = 1;
-      index = (want == 3 || want == 4) && seconds >= 1 && seconds <= 600 ? want : 2;
+      index = want >= 3 && want <= 5 && seconds >= 1 && seconds <= (want == 5 ? 60u : 600u) ? want : 2;
+      if (((want == HW_295 || want == HW_345) && seconds == 10) || (want == EX_AUTO && seconds >= 1 && seconds <= 60))
+         index = want;
+      if (ddr.index >= 5 || hw_ddr.set == 5) /* no longer than asked at first: any new value ends it */
+         index = 2;
+      if (index == 2)
+         ddr.until = at;
    } else if (index != 2 && at >= ddr.until) {
       why = 2;
       index = 2;
@@ -623,6 +649,7 @@ static uint32_t ddr_poll(void) /* logger, once per second: the index to vote for
    if (!why)
       return 0;
    ddr.index = index;
+   hw_meter = index != 2;
    note(L_DISPLAY, 57, (uint64_t)why << 32 | raw, ddr_ms() | index);
    return index;
 }
@@ -635,10 +662,24 @@ static void ddr_log(void)
       note(L_DISPLAY, 59, (uint64_t)hw_stopped.result << 32 | hw_stopped.step << 8 | hw_stopped.was, (uint64_t)hw_stopped.gdsc[0] << 32 | hw_stopped.gdsc[1]);
       note(L_DISPLAY, 60, hw_stopped.busy, ddr_ms());
    }
+   static uint32_t measured;
+   static uint64_t measured_at;
+   if (A.ex.resetting) /* the reset may be writing it */
+      ;
+   else if (!hw_clock.samples)
+      measured = 0;
+   else if (hw_clock.samples != measured && KeQueryInterruptTime() - measured_at >= 10000000) { /* with the temperature: how fast it heats up */
+      measured = hw_clock.samples;
+      measured_at = KeQueryInterruptTime();
+      note(L_DISPLAY, 62, (uint64_t)hw_clock.samples << 32 | hw_clock.low << 16 | hw_clock.high,
+           ddr_ms() | (uint32_t)InterlockedCompareExchange(&T.current, 0, 0) << 16 | hw_clock.last);
+   }
    if (hw_ddr.n == ddr.logged)
       return;
    ddr.logged = hw_ddr.n;
    KeMemoryBarrier();
+   if (!hw_meter && hw_ddr.result == HW_DDR_ACK && (hw_ddr.set == HW_295 || hw_ddr.set == HW_345)) /* the normal state: it would fill the log */
+      return;
    note(L_DISPLAY, 58, (uint64_t)hw_ddr.asked << 32 | hw_ddr.set, ddr_ms() | hw_ddr.line << 4 | hw_ddr.result);
 }
 #endif
@@ -710,12 +751,18 @@ static NTSTATUS StartDevice(IN_CONST_PVOID ctx, IN_PDXGK_START_INFO info, IN_PDX
    A.mmu.wait = wait_idle;
    A.ex.os = &os;
    A.ex.hw = &A.hw;
+#ifdef GW_DDR_VOTE
+   LARGE_INTEGER clock_hz;
+   KeQueryPerformanceCounter(&clock_hz);
+   A.ex.gov.hz = (uint64_t)clock_hz.QuadPart;
+   A.ex.gov.wanted = !switched_on(L"FixedClock"); /* 295 or 345 MHz by load, unless the user says no */
+#endif
    A.ex.ibs = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*A.ex.ibs) * EX_FIFO, TAG);
    if (!A.ex.ibs) {
       retire_gpu();
       return STATUS_INSUFFICIENT_RESOURCES;
    }
-   if (timing_wanted() && (times = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*times), TAG))) {
+   if (switched_on(L"Timing") && (times = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*times), TAG))) {
       LARGE_INTEGER hz;
       KeQueryPerformanceCounter(&hz);
       times->hz = (uint64_t)hz.QuadPart;
@@ -1034,7 +1081,14 @@ static NTSTATUS QueryAdapterInfo(IN_CONST_HANDLE adapter, IN_CONST_PDXGKARG_QUER
       if (q->InputDataSize < sizeof(UINT) || *(const UINT *)q->pInputData)
          return STATUS_INVALID_PARAMETER;
       REPLY(DXGK_NODE_PERFDATA, o);
-      o->Frequency = o->MaxFrequency = hw_keeps_state ? 0 : 345000000; /* the only clock we ask the GMU for (hw_a710.c), acknowledged, not measured */
+      uint64_t mhz = hw_keeps_state ? 0 : 345; /* asked of the GMU (hw_a710.c) and acknowledged, not measured */
+      o->MaxFrequency = mhz * 1000000;
+#ifdef GW_DDR_VOTE
+      uint32_t level = hw_ddr.set; /* once: the executor may change it */
+      mhz = !level || (level == HW_295 && hw_ddr.result == HW_DDR_FAILED) /* 295 or 345 */ || hw_stopped.result == HW_STOP_OFF ? 0 /* unknown, or no power */ : level == HW_295 ? 295 : level == 5 ? 500 : mhz;
+#endif
+      o->Frequency = mhz * 1000000;
+      o->MaxFrequency = max(o->MaxFrequency, o->Frequency);
       return STATUS_SUCCESS;
    }
    case DXGKQAITYPE_ADAPTERPERFDATA: {
@@ -1601,9 +1655,8 @@ static NTSTATUS ResetFromTimeout(IN_CONST_HANDLE adapter)
       nap();
    int ok = ex_reset_finish(&A.ex);
 #ifdef GW_DDR_VOTE
-   InterlockedIncrement(&ddr.resets);
-   ddr.until = 0;     /* a raise the logger is still holding is over too */
-   ex_vote(&A.ex, 2); /* also if the job ended by itself and nothing was reset */
+   ddr.until = 0;
+   ex_vote_over(&A.ex); /* also if the job ended by itself and nothing was reset; a raise the logger is still holding is over too */
 #endif
 #ifdef GW_DISPLAY
    if (ok)

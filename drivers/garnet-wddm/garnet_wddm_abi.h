@@ -14,7 +14,7 @@ struct gw_alloc { uint32_t magic, flags /* 0 or GW_CACHED */; uint64_t bytes; };
  * returns it when the allocation is opened, and fills it for the standard allocations Windows creates. First version: linear only. */
 #define GW_SURFACE_MAGIC 0x32574747u /* "GGW2" */
 #define GW_PRIMARY 2u                /* may be scanned out */
-struct gw_surface { uint32_t magic, flags; uint64_t bytes; uint32_t width, height, pitch, format /* DXGI_FORMAT */, modifier /* 0 = linear */, reserved; };
+struct gw_surface { uint32_t magic, flags; uint64_t bytes; uint32_t width, height, pitch, format /* DXGI_FORMAT */, modifier /* 0 = linear */, rotation /* of the display mode a primary is for: DXGI_DDI_MODE_ROTATION = D3DDDI_ROTATION; 0 = none */; };
 /* SubmitCommandVirtual: header, then count IBs. Without private data the DMA buffer itself is the only IB. */
 struct gw_submit { uint32_t magic, count /* high half: command buffers reset before their job was done, since the last submission */; };
 /* Optional between header and IBs, identified by exact private size. */

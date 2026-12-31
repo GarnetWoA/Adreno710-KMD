@@ -35,6 +35,12 @@ struct ex_os {
 struct ex_ticket { uint64_t *completed, value; int replay, offscreen; };
 struct ex_entry { uint32_t fence, kind, slot, count; struct ex_ticket ticket; };
 
+#ifdef GW_DDR_VOTE
+#define EX_AUTO 100u /* a vote: from now on 295 or 345 MHz by load, until any other vote */
+/* Executor only. Times in os->clock() ticks, hz of them per second. */
+struct ex_gov { int wanted /* the normal state: starts by itself at level 2 */, on; uint64_t hz, at /* start of the open window */, busy /* in it */, held /* how long the load asks for a change */, began; };
+#endif
+
 struct ex {
    const struct ex_os *os;
    struct hw_info *hw;
@@ -54,7 +60,9 @@ struct ex {
 #endif
 #ifdef GW_DDR_VOTE
    uint32_t vote; /* bandwidth index waiting for a job boundary, 0 = none */
+   uint32_t votes_over; /* counts resets: a raise decided before the last one is refused */
    int stop; /* emergency: hw_stop at the next step, job or not */
+   struct ex_gov gov;
 #endif
 };
 
@@ -68,8 +76,14 @@ void ex_forget(struct ex *x, uint64_t *completed);
 void ex_preempt(struct ex *x, uint32_t fence);
 #ifdef GW_DDR_VOTE
 void ex_vote(struct ex *x, uint32_t index); /* the last one before the boundary counts */
-void ex_unvote(struct ex *x); /* drops a waiting raise */
+void ex_unvote(struct ex *x); /* drops a waiting raise above the normal level */
+uint32_t ex_vote_seen(struct ex *x); /* before looking whether to raise */
+void ex_raise(struct ex *x, uint32_t index, uint32_t seen); /* 2 instead if ex_vote_over ran since that look */
+void ex_vote_over(struct ex *x); /* after a reset: 2 for good, and no older raise */
 void ex_stop(struct ex *x);
+/* Executor, around each use of the GPU: the load for EX_AUTO. */
+void ex_began(struct ex *x);
+void ex_ended(struct ex *x);
 #endif
 /* 1 = the job on the GPU uses this slot (any slot for 0) and its translations may be live. Also during a reset, until it is proven idle or
  * contained. */

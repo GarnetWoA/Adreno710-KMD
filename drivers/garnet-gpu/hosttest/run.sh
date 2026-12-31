@@ -19,7 +19,7 @@ RECOVER=1 "$O/swap" >"$O/swap.txt" || { tail -n 5 "$O/swap.txt"; exit 1; }
 "${F[@]}" -fsanitize=undefined -fno-sanitize-recover=all -DHW_MINIPORT -DGG_RESET -DGW_DISPLAY -DGW_FLIP_SWAP -DGW_DDR_VOTE "$D/../core.c" -o "$O/vote"
 for e in VOTE=1 RECOVER=1 SECOND=ok SECOND=busy SECOND=stuck; do env $e "$O/vote" >"$O/vote.txt" 2>&1 || { tail -n 5 "$O/vote.txt"; echo "ddr-vote build failed ($e)"; exit 1; }; done
 echo "ddr-vote: range, idle only, back to 2 at reset and stop, next image, GMU without an answer: PASS"
-STOPS="ok test retire recover gxhalt cxhalt switch back gmu clock cx already open late raised"
+STOPS="ok test retire recover gxhalt cxhalt switch back gmu clock cx already open late raised live unborn"
 for s in $STOPS; do STOP=$s "$O/vote" >"$O/vote.txt" 2>"$O/stop.err" || { tail -n 5 "$O/vote.txt" "$O/stop.err"; echo "hw_stop failed ($s)"; exit 1; }; done
 echo "hw_stop: deaf GMU with an endless job; each step without effect; GX without clock, CX without clock: PASS"
 STOP=ok "$O/vote" >/dev/null 2>"$O/stop.err"; s0=$(sed -n 's/^before stop //p' "$O/stop.err"); sm=$(sed -n 's/^reads \([0-9]*\) .*/\1/p' "$O/stop.err")
@@ -107,17 +107,29 @@ mutant 'capture frame copy' 's/!copying && j->ibs/j->ibs/' -DGW_DISPLAY
 mutant 'truncate bad ROQ size' 's/s->thresholds >> 20/s->thresholds >> 20 \& 1023/' -DGW_DISPLAY
 mutant 'first hang replaced' 's/if (!hang_saved)/if (1)/' -DGW_DISPLAY
 vm() { mutant "vote: $1" "$2" -DGW_DISPLAY -DGW_DDR_VOTE; }
-vm 'any index' 's/index < 2 || index > 4/0/'
+vm 'any index' 's/index < 2 || index > 5/0/'
 vm 'sent during a job' '/^enum hw_result hw_ddr_vote/,/^}/s/if (!idle())/if (0)/'
-vm 'reset keeps it' 's/if (hw_ddr.set != 2 \&\& !ddr_send(2))/if (0)/'
+vm 'reset keeps it' 's/if (hw_ddr.set != 2 \&\& (!gmu_well() || !ddr_go(2)))/if (0)/'
 vm 'stop keeps it' 's/r = hw_ddr_vote(2);/;/'
-vm 'changes the frequency' 's/, 1, 0xff, index};/, 1, 3, index};/'
+vm 'changes the frequency' 's/index == HW_345 || hw_ddr.set >= 5 ? 2 : 0xff;/2;/'
+vm '295 MHz not sent' 's/index == HW_295 ? 1 : //'
+vm '295 MHz kept on the way back' 's/index == HW_345 || hw_ddr.set >= 5 ? 2/index == HW_345 || hw_ddr.set == 5 ? 2/'
+vm '295 MHz mixed with a bus level' '/^static int ddr_go/,/^}/s/if ((index > 5) != .*/if (0)/'
+vm 'any clock' 's/ \&\& index != HW_295 \&\& index != HW_345)/ \&\& index < HW_295)/'
+vm 'clock before the bus' 's/ \&\& hw_ddr.set != 4 \&\& !ddr_send(4))/ \&\& hw_ddr.set == 5 \&\& !ddr_send(4))/'
+vm 'stays at 500 MHz' 's/hw_ddr.set >= 5 ? 2 : 0xff;/hw_ddr.set > 5 ? 2 : 0xff;/'
+vm 'any answer is an acknowledgement' 's/^   NEED(ack\[r\] >> 16 .*/   ;/'
+vm 'clock: interrupted pair used' 's/if (width <= 38)/if (1)/'
+vm 'clock: idle time counted' '/^static void meter_end/,/^}/s/^   meter.on = 0;/   ;/'
+vm 'clock: counts at the normal level' 's/if (!hw_meter || hw_ddr.set <= 2 || /if (!hw_meter || /'
+vm 'clock: samples of the level before' 's/^   RtlZeroMemory(&hw_clock.*/   ;/'
+vm 'clock: tiny jobs' 's/< 1920 || /< 1 || /'
 vm 'next image without a queue' 's/^   hfi_mem = (volatile uint32_t \*)(keep_mem.*/   ;/'
 vm 'waiting message ignored' 's/mq\[10\] != mq\[11\] || //'
 vm 'pending interrupt ignored' 's/ || rd(CM3, 0x648) \& 1) {/) {/'
 vm 'sends after a failure' '/hw_ddr.line = trace.line;/,/}/s/hfi_mem = NULL;/;/'
-vm 'recovered at an unknown level' 's/return lose(); \/\* the GPU works, but.*/trace.line = 0;/'
-vm 'refused above 2 is no loss' 's/return hw_ddr.set == 2;/return 1;/'
+vm 'reset at an unknown level' '/^enum hw_result hw_recover/,/^}/{/ddr_go(2)/{n;s/return lose();/trace.line = 0;/;}}'
+vm 'refused above 2 is no loss' 's/return !hw_ddr_high();/return 1;/'
 vm 'stop: GMU left running' 's/^      wr(CM3, 0x000, 1); .*/      ;/'
 vm 'stop: hold not checked' 's/if (rd(CM3, 0x000) == 1)$/if (1)/;s/ \&\& rd(CM3, 0x000) == 1;/;/'
 vm 'stop: GX touched beside a running GMU' 's/if (was \& HW_STOP_HELD \&\& gx_on())/if (gx_on())/'
@@ -125,13 +137,21 @@ vm 'stop: pages given back in reach of the GPU' 's/if (!off \&\& !contained)/if 
 vm 'stop: stops Windows without need' 's/if (!off \&\& !contained)/if (!off)/'
 vm 'contained without proof' 's/^   if (up \&\& !contained) .*/   if (0)/'
 vm 'owner waits for the disk' 's/^   live = ok;/   ;/'
-vm 'raised level waits for the job' 's/hw_ddr.set == 2 ? 500 : 30/500/'
+vm 'raised level waits for the job' 's/hw_ddr_high() ? 30 : 500/500/'
+vm 'refused below 2 is a loss' 's/return !hw_ddr_high();/return hw_ddr.set == 2;/'
+vm 'no answer below 2 is a loss' 's/return ok || harmless;/return ok;/'
+vm 'no answer above 2 is no loss' 's/const int harmless = .*/const int harmless = 1;/'
+vm 'raise without an answer taken for harmless' 's/const int harmless = .*/const int harmless = !hw_ddr_high();/'
+vm 'clock measured without being asked' 's/if (!hw_meter || /if (/'
 vm 'half a hang saved' 's/if (!(seq \& 1))/if (1)/'
 vm 'next hang forgotten' 's/^      if (hang_seq == seq)/      hang_unsaved = 0; if (1)/;s/^      hang_saved = 1;/      hang_saved = 1; hang_unsaved = 0;/'
 vm 'reset without an end' 's/^#define LATE() (recover.*/#define LATE() 0/'
 vm 'reset end kept' 's/^   recover_until = 0;/   ;/'
 vm 'stop: CM3 without a clock' 's/^   if (was \& HW_STOP_CX) {/   if (1) {/'
 vm 'stop: GX registers without a clock' 's/if (was \& HW_STOP_HELD \&\& gx_on())/if (was \& HW_STOP_HELD)/;s/if (was \& HW_STOP_CLOCKED \&\& gx_on())/if (was \& HW_STOP_CLOCKED)/'
+vm 'test job not proven to run' 's/return \*scratch(TEST_AT) == 1 \&\& hw_gate() == HW_BUSY;/return 1;/'
+vm 'test job ends' '/^int hw_hang/,/^}/s/0x70bc8006, 0x13,/0x70108006, 0x13,/'
+vm 'test job on top of another' '/^int hw_hang/,/^}/s/hw_park() != HW_OK || //'
 vm 'stop: no GX halt' '/^int hw_stop/,/^}/s/wr(GPU, 0x058, 1);/;/'
 vm 'stop: no CX halt' 's/wr(GPU, 0xf114, 2);/;/'
 vm 'stop: power left on' 's/^      wr(GPUCC, 0x05c, .*/      ;/'
@@ -140,7 +160,7 @@ vm 'stop: off believed at once' 's/i < 100; i++) { \/\* it must stay off/i < 1; 
 vm 'stop: tried twice' 's/^   if (stop_begun) .*/   if (0)/'
 vm 'stop: GPU not lost' '/^int hw_stop/,/^}/s/lost = 1;/;/'
 vm 'stop: not after a failed retire' 's/^#define GIVE_UP() (.*/#define GIVE_UP() hw_contain()/'
-vm 'failed vote is no loss' 's/return ddr_send(index) \&\& !lost ? HW_OK : lose();/ddr_send(index); return HW_OK;/'
+vm 'failed vote is no loss' 's/return ddr_go(index) \&\& !lost ? HW_OK : lose();/ddr_go(index); return HW_OK;/'
 mutant 'busy ignored' 's/^      return HW_BUSY;/      ;/'
 mutant 'loss not latched' '/^static enum hw_result lose/,/^}/s/lost = 1;//'
 mutant 'slot 0 writable' 's/if (!up || !slot || slot/if (!up || slot/'

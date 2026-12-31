@@ -81,15 +81,18 @@ enum hw_result hw_recover(struct hw_info *c)
 }
 
 #ifdef GW_DDR_VOTE
+struct hw_ddr hw_ddr = {.set = 2};
 static uint32_t votes, voted;
 static enum hw_result vote_result;
 static int vote_locked(void);
+static int vote_sets; /* the fake GMU keeps the level */
 static uint32_t stops;
 int hw_stop(int test) { CHECK(!test && gpu.contained && gpu.lost && !vote_locked()); stops++; return 1; }
 enum hw_result hw_ddr_vote(uint32_t index)
 {
    CHECK(!gpu.busy && !gpu.slot && !gpu.lost && !vote_locked()); /* idle, parked, no spin lock */
    votes++; voted = index;
+   if (vote_sets) hw_ddr.set = index;
    return vote_result;
 }
 #endif
@@ -126,7 +129,8 @@ static void check(int after, uint32_t fence, const struct gg_ib *ibs, uint32_t c
 #ifdef GW_DDR_VOTE
 static int vote_locked(void) { return locked; }
 #endif
-static uint64_t qpc(void) { static uint64_t t; return ++t; }
+static uint64_t clock_now;
+static uint64_t qpc(void) { return ++clock_now; }
 static const struct ex_os os = {lock, unlock, notify, check, qpc};
 
 static void reset(void)
@@ -241,10 +245,18 @@ static void ddr_votes(void)
    /* a waiting raise can be dropped, the way back not */
    reset(); votes = 0; ex_vote(&x, 4); ex_unvote(&x); ex_step(&x); CHECK(!votes);
    ex_vote(&x, 2); ex_unvote(&x); ex_step(&x); CHECK(votes == 1 && voted == 2);
+   /* a raise decided before a reset is refused, however late it arrives; one decided after it counts */
+   reset(); votes = 0;
+   uint32_t seen = ex_vote_seen(&x);
+   ex_reset_begin(&x); ex_step(&x); CHECK(ex_reset_finish(&x)); ex_vote_over(&x); ex_restart(&x);
+   ex_raise(&x, 4, seen); ex_step(&x); CHECK(votes == 1 && voted == 2);
+   ex_raise(&x, 4, ex_vote_seen(&x)); ex_step(&x); CHECK(votes == 2 && voted == 4);
+   ex_raise(&x, 4, ex_vote_seen(&x)); ex_vote_over(&x); ex_step(&x); CHECK(votes == 3 && voted == 2); /* it was waiting */
    /* emergency: in the middle of an endless job, nothing is told and nothing follows */
    reset(); stops = 0;
    gpu.hang = 1; run(1, 1); run(2, 1); ex_step(&x);
    CHECK(ex_step(&x) == EX_POLL && !stops);
+   hw_ddr.set = 5;
    ex_stop(&x);
    CHECK(ex_step(&x) == EX_SLEEP && stops == 1 && x.lost && !ntold && !ex_busy(&x, 0));
    drain(); CHECK(stops == 1 && gpu.runs == 1);
@@ -252,16 +264,121 @@ static void ddr_votes(void)
    reset(); stops = 0; ex_stop(&x); CHECK(ex_step(&x) == EX_SLEEP && stops == 1 && x.lost);
    ex_stop(&x); CHECK(ex_step(&x) == EX_SLEEP && stops == 2);
    /* a reset owns the hardware: only acknowledged, the stop waits for its end */
-   reset(); stops = 0; ex_reset_begin(&x); ex_stop(&x);
-   CHECK(ex_step(&x) == EX_SLEEP && ex_acked(&x) && !stops && !x.lost);
-   CHECK(ex_reset_finish(&x)); ex_restart(&x);
-   CHECK(ex_step(&x) == EX_SLEEP && stops == 1 && x.lost);
+   for (int back = 0; back < 2; back++) { /* back at 2 there is nothing left to stop */
+      hw_ddr.set = 5; reset(); stops = 0; ex_reset_begin(&x); ex_stop(&x);
+      CHECK(ex_step(&x) == EX_SLEEP && ex_acked(&x) && !stops && !x.lost);
+      if (back) hw_ddr.set = 2;
+      CHECK(ex_reset_finish(&x)); ex_restart(&x);
+      CHECK(ex_step(&x) == EX_SLEEP && stops == !back && x.lost == !back);
+   }
+   reset(); stops = 0; ex_stop(&x); CHECK(ex_step(&x) == EX_SLEEP && !stops && !x.lost); /* asked for just after the reset */
    /* a reset that fails ends in the stop, but not while the executor may be on the hardware */
    reset(); stops = 0; gpu.dead = 1; gpu.hang = 1; run(1, 1); ex_step(&x); ex_reset_begin(&x);
    CHECK(!ex_reset_finish(&x) && !gpu.contained && !stops && !x.lost && ex_busy(&x, 1)); /* its pages stay taken */
    ex_step(&x); CHECK(ex_acked(&x) && gpu.runs == 1); /* an executor that comes back starts nothing */
    reset(); stops = 0; gpu.dead = 1; gpu.hang = 1; run(1, 1); ex_step(&x); ex_reset_begin(&x); ex_step(&x);
    CHECK(!ex_reset_finish(&x) && gpu.contained && stops == 1);
+}
+#endif
+#ifdef GW_DDR_VOTE
+/* Dynamic clock. hz 1000000: one tick is 1 us, and each look at the clock costs one more. */
+static uint32_t auto_fence;
+static void auto_on(void)
+{
+   reset(); votes = 0; vote_sets = 1; vote_result = HW_OK; hw_ddr.set = 2; x.gov.hz = 1000000;
+   ex_vote(&x, EX_AUTO); ex_step(&x);
+   CHECK(votes == 1 && voted == HW_345 && hw_ddr.set == HW_345 && x.gov.on);
+}
+/* Rounds of one job of us, then nothing for gap us. */
+static void load(uint32_t rounds, uint32_t us, uint32_t gap)
+{
+   while (rounds--) {
+      run(++auto_fence, 1); CHECK(ex_step(&x) == EX_POLL);
+      uint32_t now = votes; clock_now += us;
+      if (us > 1000) { gpu.left = 2; CHECK(ex_step(&x) == EX_POLL && votes == now); } /* never during a job */
+      drain(); CHECK(!x.lost);
+      clock_now += gap; ex_step(&x);
+   }
+}
+static void auto_clock(void)
+{
+   /* idle: down after 1 s, not before; then nothing more to say */
+   auto_on();
+   for (int i = 0; i < 9; i++) { clock_now += 100000; ex_step(&x); }
+   CHECK(votes == 1);
+   for (int i = 0; i < 2; i++) { clock_now += 100000; ex_step(&x); }
+   CHECK(votes == 2 && voted == HW_295);
+   for (int i = 0; i < 50; i++) { clock_now += 1000000; ex_step(&x); }
+   CHECK(votes == 2);
+   /* load: up after 0.2 s, in more than one look; the idle time before it does not delay it */
+   load(9, 10000, 100); CHECK(votes == 2);
+   load(5, 10000, 100); CHECK(votes == 2);
+   load(8, 10000, 100); CHECK(votes == 3 && voted == HW_345);
+   load(500, 10000, 100); CHECK(votes == 3);
+   /* one long job is enough */
+   auto_on(); for (int i = 0; i < 11; i++) { clock_now += 100000; ex_step(&x); }
+   CHECK(voted == HW_295); load(1, 900000, 0); CHECK(votes == 3 && voted == HW_345);
+   /* 30 %: whatever the level is, it stays. A steady load never swings */
+   auto_on(); load(500, 3000, 7000); CHECK(votes == 1);
+   for (int i = 0; i < 11; i++) { clock_now += 100000; ex_step(&x); }
+   CHECK(votes == 2); load(500, 3000, 7000); CHECK(votes == 2);
+   for (uint32_t busy = 0; busy <= 100; busy += 5) { /* the same work takes 345 / 295 of the time at 295 */
+      auto_on();
+      for (int i = 0; i < 1000; i++) { uint32_t us = busy * 100 * (hw_ddr.set == HW_295 ? 345 : 295) / 345; if (us) load(1, us, us < 10000 ? 10000 - us : 0); else { clock_now += 10000; ex_step(&x); } }
+      CHECK(votes <= 2);
+   }
+   /* quiet and busy in turn, as bad as it gets: at most 2 votes in 1.2 s */
+   auto_on();
+   uint64_t from = clock_now;
+   while (clock_now - from < 60000000) if (hw_ddr.set == HW_295) load(1, 100000, 0); else { clock_now += 100000; ex_step(&x); }
+   CHECK(votes > 20 && votes <= 101);
+   /* a pause under 1 s is no reason */
+   auto_on(); for (int i = 0; i < 20; i++) { load(20, 10000, 0); for (int k = 0; k < 8; k++) { clock_now += 100000; ex_step(&x); } }
+   CHECK(votes == 1);
+   /* display copies count */
+   auto_on(); for (int i = 0; i < 50; i++) { ex_began(&x); clock_now += 40000; ex_ended(&x); clock_now += 60000; ex_step(&x); }
+   CHECK(votes == 1);
+   /* the end: any other vote, from either level, for good */
+   for (int slow = 0; slow < 2; slow++) {
+      auto_on(); if (slow) for (int i = 0; i < 11; i++) { clock_now += 100000; ex_step(&x); }
+      CHECK(hw_ddr.set == (slow ? HW_295 : HW_345));
+      uint32_t n = votes; ex_vote(&x, 2); ex_step(&x); CHECK(votes == n + 1 && voted == 2 && !x.gov.on);
+      load(100, 10000, 0); for (int i = 0; i < 50; i++) { clock_now += 100000; ex_step(&x); }
+      CHECK(votes == n + 1);
+   }
+   /* a recovery that went back to 2 behind it, or a first vote refused: off */
+   auto_on(); hw_ddr.set = 2; for (int i = 0; i < 50; i++) { clock_now += 100000; ex_step(&x); }
+   CHECK(votes == 1 && !x.gov.on);
+   /* a reset takes it back, in the middle of a job too */
+   auto_on(); gpu.hang = 1; run(1, 1); ex_step(&x); ex_reset_begin(&x); ex_step(&x); CHECK(ex_reset_finish(&x)); hw_ddr.set = 2; ex_vote_over(&x); ex_restart(&x);
+   for (int i = 0; i < 50; i++) { clock_now += 100000; ex_step(&x); }
+   CHECK(votes == 2 && voted == 2 && !x.gov.on && !x.lost);
+   /* the GMU does not answer a change: no job after it */
+   auto_on(); stops = 0; vote_result = HW_LOST; for (int i = 0; i < 11; i++) { clock_now += 100000; ex_step(&x); }
+   CHECK(stops == 1 && x.lost && votes == 2); run(2, 1); drain(); CHECK(!gpu.runs && votes == 2);
+   vote_result = HW_OK;
+   /* the normal state: starts by itself, only at level 2, and comes back after a trial of another level */
+   reset(); votes = 0; hw_ddr.set = 2; x.gov.hz = 1000000; x.gov.wanted = 1;
+   ex_step(&x); CHECK(votes == 1 && hw_ddr.set == HW_345 && x.gov.on);
+   for (int i = 0; i < 11; i++) { clock_now += 100000; ex_step(&x); }
+   CHECK(votes == 2 && hw_ddr.set == HW_295);
+   ex_vote(&x, 5); ex_step(&x); CHECK(votes == 3 && hw_ddr.set == 5 && !x.gov.on);
+   load(50, 10000, 0); for (int i = 0; i < 50; i++) { clock_now += 100000; ex_step(&x); }
+   CHECK(votes == 3 && hw_ddr.set == 5);
+   ex_vote(&x, 2); ex_step(&x); CHECK(votes == 4 && hw_ddr.set == 2); ex_step(&x); CHECK(votes == 5 && hw_ddr.set == HW_345 && x.gov.on);
+   ex_vote(&x, EX_AUTO); ex_unvote(&x); CHECK(x.vote == EX_AUTO); ex_step(&x); CHECK(x.gov.on && x.gov.wanted);
+   stops = 0; ex_stop(&x); CHECK(!x.stop); /* 295 and 345 are no emergency */
+   /* off for good after a reset, a recovery of a copy, or a GMU that says nothing: no loss, and no more votes */
+   for (int how = 0; how < 3; how++) {
+      reset(); votes = 0; hw_ddr.set = 2; hw_ddr.result = HW_DDR_ACK; x.gov.hz = 1000000; x.gov.wanted = 1; ex_step(&x); CHECK(votes == 1);
+      if (!how) { ex_reset_begin(&x); ex_step(&x); CHECK(ex_reset_finish(&x)); ex_vote_over(&x); ex_restart(&x); }
+      else if (how == 1) hw_ddr.set = 2;
+      else { hw_ddr.result = HW_DDR_FAILED; for (int i = 0; i < 11; i++) { clock_now += 100000; ex_step(&x); } CHECK(votes == 2); }
+      uint32_t n = votes + !how;
+      load(100, 10000, 0); for (int i = 0; i < 50; i++) { clock_now += 100000; ex_step(&x); }
+      CHECK(votes == n && !x.gov.on && !x.gov.wanted && !x.lost && !stops);
+   }
+   hw_ddr.result = HW_DDR_ACK; vote_sets = 0; hw_ddr.set = 2;
 }
 #endif
 int main(void)
@@ -463,6 +580,7 @@ int main(void)
    CHECK(times.n == 3 && gpu.wptr == plain); /* no stamp memory: no extra packets */
 #ifdef GW_DDR_VOTE
    ddr_votes();
+   auto_clock();
 #endif
    puts("EXEC PASS");
    return 0;
